@@ -178,8 +178,12 @@ fn playlist_named_service_player_discovery() {
     }
     assert!(buf.windows(1).any(|w| w == [0x47]), "no TS sync in named service stream");
     // HEAD probe is instant and does not occupy a slot.
-    let head = get("/Test/Chan1");
-    let _ = head;
+    let mut s = TcpStream::connect(("127.0.0.1", http_port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    write!(s, "HEAD /Test/Chan1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    assert!(out.contains("200 OK"), "{out}");
 }
 
 #[test]
