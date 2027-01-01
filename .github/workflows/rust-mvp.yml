@@ -79,13 +79,13 @@ jobs:
           chmod +x "$APK"
           "$APK" mkpkg \
             --info "name:rtp2httpd-rs" \
-            --info "version:${VER}-r1" \
+            --info "version:${VER}-r2" \
             --info "arch:aarch64_cortex-a53" \
             --info "description:rtp2httpd full Rust (RTP/UDP/RTSP to HTTP, FCC, playlist, DLNA, HDHomeRun)" \
             --info "license:GPL-2.0" \
             --info "depends:libc" \
             --files pkg \
-            --output "dist/rtp2httpd-rs-${VER}-r1-aarch64_cortex-a53-${DATE}.apk"
+            --output "dist/rtp2httpd-rs-${VER}-r2-aarch64_cortex-a53-${DATE}.apk"
           ls -lh dist/
       - uses: actions/upload-artifact@v4
         with:
