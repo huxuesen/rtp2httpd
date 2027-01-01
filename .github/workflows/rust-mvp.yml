@@ -18,7 +18,16 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Test
-        run: cargo test --release --manifest-path rust/Cargo.toml
+        run: |
+          set +e
+          cargo test --release --manifest-path rust/Cargo.toml 2>&1 | tee test.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            grep -E '^(error|warning: unused|test .* FAILED|failures:|---- .* stdout ----|thread .* panicked|assertion|note: run with)' test.log | head -40 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+          fi
+          exit "$rc"
       - name: Build x86_64 release
         run: |
           set -eux

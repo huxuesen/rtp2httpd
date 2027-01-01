@@ -333,9 +333,6 @@ fn handle_client(mut stream: TcpStream, server: Arc<Server>) {
     // --- HDHomeRun ---
     if cfg.hdhomerun {
         let base = base_url(&req, cfg);
-        let uuid = discovery::device_uuid(
-            cfg.lan_device_id.as_deref().unwrap_or("rtp2httpd-rs"),
-        );
         match path.as_str() {
             "/discover.json" => {
                 let body = discovery::hdhomerun_discover_json(
