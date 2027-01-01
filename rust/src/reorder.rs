@@ -71,8 +71,41 @@ impl ReorderBuffer {
         if diff as usize >= self.window {
             // Too far ahead: the gap is not going to fill. Skip to the
             // oldest buffered packet (or this one) and continue.
+            // NOTE: must not recurse into push() here -- with an empty
+            // buffer skip_gap() changes nothing and the same diff would
+            // recurse until the stack overflows (seen in the field).
             let mut out = self.skip_gap();
-            out.extend(self.push(seq, payload));
+            let next = self.next.unwrap();
+            let diff = seq_diff(seq, next);
+            if diff < 0 {
+                self.dropped_late += 1;
+                return out;
+            }
+            if diff == 0 {
+                self.next = Some(next.wrapping_add(1));
+                self.delivered += 1;
+                out.push(payload);
+                out.extend(self.drain_contiguous());
+                return out;
+            }
+            if diff as usize >= self.window {
+                // Buffer was empty (or still far behind): resync to
+                // this packet and deliver it immediately.
+                self.skipped_gap += diff as u64;
+                self.next = Some(seq.wrapping_add(1));
+                self.delivered += 1;
+                self.gap_since = None;
+                out.push(payload);
+                return out;
+            }
+            if self.buf.contains_key(&diff) {
+                self.dropped_dup += 1;
+                return out;
+            }
+            if self.gap_since.is_none() {
+                self.gap_since = Some(Instant::now());
+            }
+            self.buf.insert(diff, payload);
             return out;
         }
         if self.gap_since.is_none() {
@@ -246,5 +279,15 @@ mod tests {
         r.push(12, p(12));
         r.push(14, p(14));
         assert_eq!(bytes(r.drain_all()), vec![12, 14]);
+    }
+
+    #[test]
+    fn far_jump_with_empty_buffer_resyncs() {
+        // Regression: diff >= window with an empty buffer used to
+        // recurse into push() forever (stack overflow in the field).
+        let mut r = ReorderBuffer::new(64, Duration::from_millis(200));
+        assert_eq!(bytes(r.push(10, p(10))), vec![10]);
+        assert_eq!(bytes(r.push(500, p(1))), vec![1]);
+        assert_eq!(bytes(r.push(501, p(2))), vec![2]);
     }
 }
