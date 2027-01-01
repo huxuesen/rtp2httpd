@@ -2096,8 +2096,13 @@ mod tests {
             }
         });
 
+        // Probe UDP availability against a throwaway sink, NOT the media
+        // socket: a probe datagram queued there would be mistaken for the
+        // punch packet below.
+        let sink = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sink_port = sink.local_addr().unwrap().port();
         let udp_blocked = UdpSocket::bind("127.0.0.1:0")
-            .and_then(|s| s.send_to(b"probe", ("127.0.0.1", media_port)))
+            .and_then(|s| s.send_to(b"probe", ("127.0.0.1", sink_port)))
             .is_err();
         if udp_blocked {
             eprintln!("skipping UDP media/punch assertions: UDP sendto blocked in this environment");
@@ -2115,7 +2120,12 @@ mod tests {
 
             // The ZXV10STB punch must have arrived at the media port.
             media.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            let (pn, _) = media.recv_from(&mut punch).unwrap();
+            let pn = loop {
+                let (pn, _) = media.recv_from(&mut punch).unwrap();
+                if pn >= 8 && &punch[..8] == b"ZXV10STB" {
+                    break pn;
+                }
+            };
             assert_eq!(pn, 84);
             assert_eq!(&punch[..8], b"ZXV10STB");
             assert_eq!(&punch[12..16], &[127, 0, 0, 1]);
