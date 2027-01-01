@@ -1,0 +1,17 @@
+[package]
+name = "rtp2httpd-rs"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-only"
+description = "Rust core MVP of rtp2httpd: multicast RTP/UDP to HTTP with telecom/ZTE FCC"
+
+[dependencies]
+socket2 = "0.5"
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

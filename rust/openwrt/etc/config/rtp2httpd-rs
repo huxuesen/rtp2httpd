@@ -1,0 +1,27 @@
+config instance 'main'
+	option disabled '1'
+	option respawn '1'
+
+	# HTTP listen address: bare port, ip:port, or leave for default 5140.
+	# Default 5141 so it can run side by side with the C version on 5140.
+	option listen '5141'
+
+	# Upstream interfaces (interface name or IPv4 address).
+	# Fill in for your line, e.g. multicast on the public multicast VLAN
+	# device and FCC on the IPTV service VLAN device.
+	# option upstream_interface 'iptv'
+	option upstream_interface_multicast 'pon0.80'
+	option upstream_interface_fcc 'pon0.2802'
+	option upstream_interface_rtsp 'pon0.2802'
+
+	# FCC local listen port range. Keep it disjoint from the C version's
+	# range (typically 40000-40100) when running side by side.
+	option fcc_listen_port_range '40100-40200'
+
+	option mcast_rejoin_interval '30'
+	option maxclients '32'
+	option udp_rcvbuf_size '1048576'
+	option status_page_path '/status'
+
+	# Optional upstream M3U playlist URL for /playlist.m3u (http only).
+	# option m3u_url 'http://example.com/playlist.m3u'

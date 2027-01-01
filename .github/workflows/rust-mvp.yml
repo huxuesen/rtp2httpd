@@ -1,0 +1,84 @@
+name: Rust MVP
+
+on:
+  push:
+    branches: [rust-mvp]
+    paths:
+      - "rust/**"
+      - ".github/workflows/rust-mvp.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build-x86_64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test
+        run: cargo test --manifest-path rust/Cargo.toml
+      - name: Build x86_64 release
+        run: |
+          set -eux
+          cargo build --release --manifest-path rust/Cargo.toml
+          DATE=$(TZ=Asia/Shanghai date +%Y.%m.%d-%H%M)
+          mkdir -p dist
+          cp rust/target/release/rtp2httpd-rs "dist/rtp2httpd-rs-x86_64-${DATE}"
+          ls -lh dist/
+          echo "DATE=${DATE}" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rtp2httpd-rs-x86_64-${{ env.DATE }}
+          path: dist/*
+
+  build-apk-aarch64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build aarch64 musl static binary
+        run: |
+          set -eux
+          # Prebuilt musl cross toolchain image; do NOT build Rust inside
+          # the OpenWrt buildroot.
+          docker run --rm -v "$PWD:/work" -w /work/rust \
+            messense/rust-musl-cross:aarch64-musl \
+            cargo build --release --target aarch64-unknown-linux-musl
+          file rust/target/aarch64-unknown-linux-musl/release/rtp2httpd-rs
+          ls -lh rust/target/aarch64-unknown-linux-musl/release/rtp2httpd-rs
+          DATE=$(TZ=Asia/Shanghai date +%Y.%m.%d-%H%M)
+          echo "DATE=${DATE}" >> "$GITHUB_ENV"
+          VER=$(grep -m1 '^version' rust/Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+          echo "VER=${VER}" >> "$GITHUB_ENV"
+      - name: Assemble apk package root
+        run: |
+          set -eux
+          mkdir -p pkg/usr/bin pkg/etc/init.d pkg/etc/config dist
+          install -m0755 rust/target/aarch64-unknown-linux-musl/release/rtp2httpd-rs \
+            pkg/usr/bin/rtp2httpd-rs
+          install -m0755 rust/openwrt/etc/init.d/rtp2httpd-rs pkg/etc/init.d/rtp2httpd-rs
+          install -m0644 rust/openwrt/etc/config/rtp2httpd-rs pkg/etc/config/rtp2httpd-rs
+          cp pkg/usr/bin/rtp2httpd-rs "dist/rtp2httpd-rs-aarch64-${DATE}"
+      - name: Build apk with apk-tools
+        run: |
+          set -eux
+          # Alpine apk-tools-static provides `apk mkpkg`
+          curl -fsSL -o apk-tools.apk https://dl-cdn.alpinelinux.org/alpine/edge/main/x86_64/apk-tools-static-3.0.15-r1.apk
+          mkdir -p apktools && tar -xzf apk-tools.apk -C apktools
+          APK="$(find apktools -name 'apk.static' -o -name 'apk' | head -1)"
+          chmod +x "$APK"
+          "$APK" mkpkg \
+            --info "name:rtp2httpd-rs" \
+            --info "version:${VER}-r1" \
+            --info "arch:aarch64" \
+            --info "description:rtp2httpd Rust core MVP (multicast RTP/UDP to HTTP, telecom/ZTE FCC)" \
+            --info "license:GPL-2.0" \
+            --info "depends:libc" \
+            --files pkg \
+            --output "dist/rtp2httpd-rs-${VER}-r1-aarch64-${DATE}.apk"
+          ls -lh dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rtp2httpd-rs-aarch64-apk-${{ env.DATE }}
+          path: dist/*
