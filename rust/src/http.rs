@@ -217,15 +217,10 @@ fn handle_client(mut stream: TcpStream, cfg: Arc<Config>, manager: Arc<Manager>)
         return;
     };
     let rest = rest.strip_suffix('/').unwrap_or(rest);
-    let Some((ip_str, port_str)) = rest.rsplit_once(':') else {
-        respond_text(
-            &mut stream,
-            400,
-            "Bad Request",
-            "text/plain",
-            "expected /rtp/<ip>:<port>\n",
-        );
-        return;
+    // Port defaults to 1234 when omitted, same as the C version.
+    let (ip_str, port_str) = match rest.rsplit_once(':') {
+        Some((ip, port)) => (ip, port),
+        None => (rest, "1234"),
     };
     let (Ok(group), Ok(port)) = (ip_str.parse::<Ipv4Addr>(), port_str.parse::<u16>()) else {
         respond_text(
@@ -245,12 +240,9 @@ fn handle_client(mut stream: TcpStream, cfg: Arc<Config>, manager: Arc<Manager>)
             Some("huawei") => {
                 log("fcc-type=huawei is not implemented in the Rust MVP; falling back to pure multicast");
             }
-            Some(other) if other != "telecom" => {
-                log(&format!(
-                    "unknown fcc-type={other}; falling back to pure multicast"
-                ));
-            }
-            _ => match fcc.parse::<SocketAddr>() {
+            // Any non-huawei value (including typos) means telecom/ZTE,
+            // same as the C version.
+            Some(_) | None => match fcc.parse::<SocketAddr>() {
                 Ok(SocketAddr::V4(v4)) => fcc_server = Some(v4),
                 _ => {
                     respond_text(
@@ -264,6 +256,15 @@ fn handle_client(mut stream: TcpStream, cfg: Arc<Config>, manager: Arc<Manager>)
                 }
             },
         }
+    }
+
+    // HEAD: headers only, does not occupy a client slot (C version too).
+    if req.method == "HEAD" {
+        let headers = "HTTP/1.1 200 OK\r\n\
+                       Content-Type: video/mp2t\r\n\
+                       Connection: close\r\n\r\n";
+        let _ = stream.write_all(headers.as_bytes());
+        return;
     }
 
     let key = ChannelKey { group, port };
@@ -289,17 +290,36 @@ fn handle_client(mut stream: TcpStream, cfg: Arc<Config>, manager: Arc<Manager>)
             .unwrap_or_else(|| "none".to_string())
     ));
 
+    // Lazy headers, like the C version: only send 200 once the first
+    // media payload arrives; if nothing shows up, answer 503 so the
+    // player can retry instead of hanging on a dead channel.
+    let first = match sub.rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(p) => p,
+        Err(_) => {
+            respond_text(
+                &mut stream,
+                503,
+                "Service Unavailable",
+                "text/plain",
+                "no stream data (channel unavailable or FCC/multicast not flowing)\n",
+            );
+            manager.unsubscribe(&sub);
+            return;
+        }
+    };
     let headers = "HTTP/1.1 200 OK\r\n\
-                   Content-Type: video/MP2T\r\n\
+                   Content-Type: video/mp2t\r\n\
                    Cache-Control: no-cache\r\n\
                    Access-Control-Allow-Origin: *\r\n\
                    Connection: close\r\n\r\n";
-    if stream.write_all(headers.as_bytes()).is_err() {
+    if stream.write_all(headers.as_bytes()).is_err()
+        || stream.write_all(&first).is_err()
+    {
         manager.unsubscribe(&sub);
         return;
     }
     stream.set_nodelay(true).ok();
-    let mut sent: u64 = 0;
+    let mut sent: u64 = first.len() as u64;
     loop {
         match sub.rx.recv_timeout(Duration::from_secs(1)) {
             Ok(payload) => {

@@ -688,13 +688,30 @@ impl Upstream {
         let out = self.reorder.poll_timeout();
         self.broadcast_payloads(out);
 
-        // Periodic multicast rejoin.
-        if self.joined && self.cfg.mcast_rejoin_interval > 0 {
+        // Periodic multicast rejoin: re-issue IP_ADD_MEMBERSHIP to make
+        // the kernel send a fresh IGMP report upstream. Deliberately do
+        // NOT drop the membership first (that would gap the stream);
+        // a duplicate join failing with EADDRINUSE is expected/harmless.
+        // (The C version sends raw IGMPv2+v3 reports instead.)
+        if self.joined
+            && self.cfg.mcast_rejoin_interval > 0
+            && self.channel.key.group.is_multicast()
+        {
             if self.last_rejoin.elapsed() >= Duration::from_secs(self.cfg.mcast_rejoin_interval) {
                 self.last_rejoin = Instant::now();
-                self.leave_multicast();
-                if let Err(e) = self.join_multicast() {
-                    log(&format!("multicast rejoin failed: {e}"));
+                let iface_ip = self
+                    .cfg
+                    .multicast_interface()
+                    .and_then(resolve_interface_ipv4)
+                    .unwrap_or(Ipv4Addr::UNSPECIFIED);
+                if let Ok(clone) = self.mcast_sock.try_clone() {
+                    match Socket::from(clone)
+                        .join_multicast_v4(&self.channel.key.group, &iface_ip)
+                    {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {}
+                        Err(e) => log(&format!("multicast rejoin failed: {e}")),
+                    }
                 }
             }
         }

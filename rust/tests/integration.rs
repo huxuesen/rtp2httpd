@@ -80,7 +80,7 @@ fn udp_rtp_to_http() {
     }
     let text = String::from_utf8_lossy(&buf);
     assert!(text.contains("200 OK"), "headers: {}", &text[..text.len().min(300)]);
-    assert!(text.contains("video/MP2T"));
+    assert!(text.contains("video/mp2t"));
     let split = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
     let body = &buf[split..];
     assert!(body.len() >= 4 * 188, "body too short: {}", body.len());

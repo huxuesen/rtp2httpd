@@ -12,7 +12,7 @@
 
 - CLI 兼容子集（见下表），未知参数报错退出，不静默忽略。
 - `GET /rtp/<组播IP>:<端口>[?fcc=<IP>:<端口>]`、`GET /udp/<IP>:<端口>`
-  转 HTTP TS 流（`Content-Type: video/MP2T`，close 分隔）。
+  转 HTTP TS 流（`Content-Type: video/mp2t`，close 分隔）。
 - 组播按 `--upstream-interface-multicast` 指定网卡 join
   （接口 IP 绑定 + 尽力 `SO_BINDTODEVICE`），`--mcast-rejoin-interval`
   定期 rejoin；最后一个客户端断开后 leave。
