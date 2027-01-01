@@ -24,7 +24,9 @@ pub fn serve(cfg: Arc<Config>, manager: Arc<Manager>) -> Result<(), String> {
                     Ok(s) => {
                         let cfg = cfg.clone();
                         let manager = manager.clone();
-                        std::thread::spawn(move || handle_client(s, cfg, manager));
+                        let _ = std::thread::Builder::new()
+                            .stack_size(1024 * 1024)
+                            .spawn(move || handle_client(s, cfg, manager));
                     }
                     Err(e) => log(&format!("accept error: {e}")),
                 }

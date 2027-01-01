@@ -46,7 +46,7 @@ impl Default for Config {
             player_page_path: None,
             rtsp_user_agent: None,
             m3u_url: None,
-            fcc_timeout_ms: 500,
+            fcc_timeout_ms: 80,
             reorder_window: 64,
             reorder_timeout_ms: 200,
         }

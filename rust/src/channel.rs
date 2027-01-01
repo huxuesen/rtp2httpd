@@ -176,6 +176,9 @@ impl Manager {
         let ch = channel.clone();
         std::thread::Builder::new()
             .name(format!("chan-{}:{}", key.group, key.port))
+            // musl's default thread stack (128 KiB) is too small for the
+            // channel loop under burst load; it overflowed in the field.
+            .stack_size(4 * 1024 * 1024)
             .spawn(move || run_channel(ch, cfg, fcc_server))
             .map_err(|e| format!("spawn channel thread: {e}"))?;
 
