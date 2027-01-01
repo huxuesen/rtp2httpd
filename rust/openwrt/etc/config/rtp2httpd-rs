@@ -25,3 +25,12 @@ config instance 'main'
 
 	# Optional upstream M3U playlist URL for /playlist.m3u (http only).
 	# option m3u_url 'http://example.com/playlist.m3u'
+
+	# Full-Rust extras (all optional):
+	# option external_m3u 'http://example.com/playlist.m3u'
+	# option external_m3u_update_interval '7200'
+	# option player_page_path '/player'
+	# option rtsp_user_agent 'Lavf/60.16.100'
+	# option hdhomerun '0'
+	# option dlna_dms '0'
+	# option video_snapshot '0'

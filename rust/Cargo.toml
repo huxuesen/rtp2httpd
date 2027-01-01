@@ -1,9 +1,9 @@
 [package]
 name = "rtp2httpd-rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "GPL-2.0-only"
-description = "Rust core MVP of rtp2httpd: multicast RTP/UDP to HTTP with telecom/ZTE FCC"
+description = "Full Rust rtp2httpd: multicast RTP/UDP/RTSP to HTTP, FCC, playlist, DLNA, HDHomeRun"
 
 [dependencies]
 socket2 = "0.5"

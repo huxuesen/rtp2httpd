@@ -1,77 +1,107 @@
-# rtp2httpd-rs（Rust 核心 MVP）
+# rtp2httpd-rs（全 Rust 版）
 
-`rtp2httpd` 的 Rust 核心重写，位于 `rust-mvp` 分支的 `rust/` 目录，
+`rtp2httpd` 的 Rust 重写，位于 `rust-mvp` 分支的 `rust/` 目录，
 与 C 源码（`src/`）并存对照，互不影响。许可证 GPL-2.0，与上游一致。
 
-定位：只做核心转发——组播 RTP/UDP 转 HTTP + 电信/中兴制式 FCC
-快速换台。依赖只有 `socket2` + `libc`，无 async 运行时：
-每频道一线程（拥有 UDP socket、重排缓冲、FCC 状态机），
-每 HTTP 客户端一线程（有界队列，慢客户端丢包计数、不拖垮他人）。
+定位：功能对等替代 C 版日常使用。依赖只有 `socket2` + `libc`，
+无 async 运行时：每频道一线程（拥有 UDP socket、重排缓冲、FCC
+状态机），每 HTTP 客户端一线程（有界队列，慢客户端丢包计数、
+不拖垮他人；写出合并批量发送，缩略图并行探测不互相拖慢）。
 
 ## 已实现
 
-- CLI 兼容子集（见下表），未知参数报错退出，不静默忽略。
-- `GET /rtp/<组播IP>:<端口>[?fcc=<IP>:<端口>]`、`GET /udp/<IP>:<端口>`
-  转 HTTP TS 流（`Content-Type: video/mp2t`，close 分隔）。
-- 组播按 `--upstream-interface-multicast` 指定网卡 join
-  （接口 IP 绑定 + 尽力 `SO_BINDTODEVICE`），`--mcast-rejoin-interval`
-  定期 rejoin；最后一个客户端断开后 leave。
-- RTP 头剥离（含 CSRC、扩展头、padding）；裸 TS 也接受。
-- 小窗口乱序重排（默认 64 包 / 200ms 超时跳过，`--reorder-window`、
-  `--reorder-timeout-ms` 可调）；同源复用：同一组播组只 join 一份，
-  多个 HTTP 客户端共享。
-- 电信/中兴/烽火 FCC：FMT 2 请求三连发 → FMT 3 响应（含端点更新、
-  重定向 ≤5 次、媒体端口 NAT 打洞空包）→ 单播突发 → FMT 4 同步后
-  join 组播 → 首个组播包序号 S 触发 FMT 5 终止（S+2）→ 单播追到
-  S-1（或尾部静默 100ms）后按序号无缝交接。信令超时
-  （默认 500ms，`--fcc-timeout-ms`）自动降级纯组播，不黑屏等待。
-  **注意：FCC 只做了协议实现与编解码单测，尚未在真实线路实测。**
-- `GET /status`（路径可配）：JSON，含活跃频道、客户端数、收发字节、
-  慢客户端丢弃数、FCC 状态。
-- `GET /playlist.m3u`：配置 `--m3u-url`（别名 `--external-m3u`）后
-  拉取上游清单，把 `rtp://`/`udp://` 地址改写为本机 `/rtp/` 形式
-  （保留 `fcc=` 等查询参数）；未配置返回 404 说明。
-- OpenWrt apk 打包骨架（`openwrt/` + CI），包名 `rtp2httpd-rs`，
-  与 C 版并存。
+### 核心转发
+- `GET /rtp/<组播IP>:<端口>[?fcc=<IP>:<端口>][&fcc-type=huawei][&fec=<端口>]`、
+  `GET /udp/<IP>:<端口>` 转 HTTP TS 流。组播 socket **绑组地址**
+  过滤（绑 0.0.0.0 会在 omcproxy M2U 环境收到全部频道流量）。
+- 同源复用、乱序重排（64 包/200ms，FEC 时 512）、RTP 头剥离、
+  裸 TS 接受、定期 rejoin、末客户端断开 leave。
+- HEAD 探测只回头不占名额；懒发响应头，无数据 5 秒回 503。
 
-## 未实现（明确清单）
+### FCC 快速换台
+- 电信/中兴/烽火制式：FMT2 请求三连发 → FMT3 响应（端点更新、
+  重定向 ≤5、NAT 打洞）→ 单播突发 → FMT4 同步 join 组播 →
+  FMT5 终止 → 序号对齐无缝交接。信令超时默认 80ms（与 C 版一致）
+  降级纯组播。**已在山东联通临沂中兴线路实测**（FCC 服务器响应
+  不稳定时自动降级，与 C 版行为一致）。
+- 华为制式（`fcc-type=huawei`）：FMT5 请求（32B，带本地 IP 与
+  信令端口）→ FMT6 响应决策表（无单播/单播/重定向）→ NAT 打洞
+  包 → 双 socket（媒体 P / 信令 P+1）单播突发 → FMT8 同步 →
+  FMT9 终止交接。协议编解码有单测对照 C 版；**无华为线路实测**。
 
-- RTSP 转 HTTP、时移回看、catchup、中兴 x-NAT、STUN 穿透
-  （`--upstream-interface-rtsp`、`--rtsp-user-agent` 只解析不生效）。
-- 华为 FCC（`fcc-type=huawei` 会记日志并降级纯组播）。
-- Web 播放器、状态页 HTML（只有 JSON 状态）、EPG、台标。
-- DLNA/DMS/DMC、HDHomeRun、SSDP/UPnP、视频截图、LAN 服务。
-- HTTP 反代（`/http/`）、HLS、配置文件（INI）读取、LuCI 界面。
-- FEC 前向纠错（C 版有）、`MSG_ZEROCOPY`、多 worker 进程模型
-  （`--workers` 接受但忽略）。
-- 清单拉取只支持 `http://`（无 TLS），无定时更新、无缓存。
+### RTSP 转 HTTP
+- `GET /rtsp/<host>:<port>/<path>` 与播放列表里的 `rtsp://` 源。
+- OPTIONS/DESCRIBE/SETUP/PLAY/TEARDOWN、UDP 双端口、TCP
+  interleaved 回退、Digest/Basic 鉴权、重定向、keepalive。
+- 中兴 x-NAT 穿透（x-NAT header + UDP 身份打洞包）、STUN 映射
+  发现（`--rtsp-stun-server` 解析兼容，见差距说明）。
+- 时移回看：catchup/playseek 等 query 参数按 C 版规则拼入
+  RTSP URL。本地假 RTSP 服务器集成测试覆盖握手+收流；
+  **无真实运营商单播源实测**（临沂单播需鉴权 token）。
 
-## 与 C 版参数对照
+### 播放列表与具名服务
+- `--external-m3u <url>`（别名 `--m3u-url`）拉取上游清单，
+  `--external-m3u-update-interval` 定时刷新（默认 7200s）；
+  配置文件 `[services]` 内嵌清单。https 拉取走系统 curl/wget
+  （二进制不带 TLS 栈）。
+- 每频道生成具名服务 URL `http://<host>/<分组>/<频道>`
+  （重名自动 /2、/3），`/playlist.m3u` 输出改写后清单，
+  保留 EXTINF 属性与 EPG `url-tvg` 头。rtp/udp/rtsp/http 源
+  及 `http://host:port/rtp/...` 包裹形式都识别。
+- `/epg.xml`、`/epg.xml.gz`：按清单 url-tvg 代理 EPG，缓存 1 小时。
 
-| C 版参数 | Rust MVP | 说明 |
-|---|---|---|
-| `-C` / `--noconfig` | ✅ | 不读配置文件（唯一模式） |
-| `--listen <ip> <port>` | ✅ | 也接受 `<ip>:<port>`、`<port>`、可多次 |
-| `--upstream-interface` | ✅ | 网卡名或 IPv4 |
-| `--upstream-interface-multicast/-fcc` | ✅ | |
-| `--upstream-interface-rtsp` | 解析 | RTSP 未实现 |
-| `--fcc-listen-port-range` | ✅ | 本地 FCC 端口段，环形扫描 |
-| `--mcast-rejoin-interval` | ✅ | 秒，0 关闭 |
-| `--maxclients` | ✅ | 默认 32 |
-| `--workers` | 解析 | 线程模型不同，忽略 |
-| `--udp-rcvbuf-size` | ✅ | |
-| `--status-page-path` | ✅ | JSON 而非 HTML |
-| `--player-page-path` | 解析 | 播放器未实现 |
-| `--rtsp-user-agent` | 解析 | RTSP 未实现 |
-| `--external-m3u` | ✅ | 别名 `--m3u-url`，仅 http |
-| 其他（`--dlna-*`、`--hdhomerun` 等） | ❌ | 报错退出 |
+### Web 界面
+- `/player`（路径可配）：频道列表+搜索+播放页（简版，
+  浏览器原生 video 元素；TS 直放能力取决于浏览器）。
+- `/status`（路径可配）：HTML 状态页；`?format=json` 或
+  `/api/status` 返回 JSON（频道/客户端/字节/丢弃/FCC 状态）。
+- `/` 有清单时同播放器页。
 
-已知行为差异：FCC 信令超时默认 500ms（C 版 80ms，可用
-`--fcc-timeout-ms 80` 对齐）；交接时缓冲的组播包立即刷入重排缓冲
-（C 版等下一个组播包到达才刷，靠序号去重，结果等价）；
-重排窗口默认 64 包（C 版无 FEC 时 32）。
+### HTTP 反代
+- `GET /http/<host>/<path>`、`GET /https/<host>/<path>` 流式反代，
+  Range 透传，chunked 解码；HLS 清单自动改写分片 URL 走反代。
+  https 上游走系统 curl/wget 缓冲转发（非流式）。
 
-## 本地构建与测试
+### HDHomeRun / DLNA
+- `--hdhomerun`：`/discover.json`、`/lineup.json`、
+  `/lineup_status.json`、`/lineup.post`、`/device.xml`、
+  `/auto/v<频道号>`，UDP 65001 发现回复（C 版无 UDP 发现，
+  本版额外提供；回复不带 BASE_URL tag，见差距）。
+- `--dlna-dms`：SSDP 通告/M-SEARCH 响应（239.255.255.250:1900），
+  `/dlna/device.xml` 描述、ContentDirectory Browse（分组文件夹）、
+  SCPD、control/event 端点（事件订阅只接受不推送）。
+
+### FEC
+- 中国 IPTV 头端私有 RS-FEC（PT 97/127，12B FEC 头，k+m 组）：
+  解析、组管理、Reed-Solomon 恢复（k=100,m=5 硬编码矩阵与
+  C 版一致），混在媒体端口或 `?fec=<端口>` 独立端口都支持，
+  恢复包喂回重排缓冲。**无真实 FEC 线路实测**。
+
+### 配置兼容
+- CLI 兼容 C 版全部长选项（--listen/--config/--noconfig/
+  --maxclients/--workers/--external-m3u/--hdhomerun/--dlna-dms/
+  --r2h-token/--hostname/--app-path-prefix 等），未知参数报错。
+- INI 配置文件：`[global]` 键值、`[bind]` 监听、`[services]`
+  内嵌清单；默认读 `/etc/rtp2httpd.conf`，`-C` 禁用，CLI 覆盖。
+- `r2h-token` 鉴权（query 或 X-R2h-Token 头）、CORS 配置、
+  XFF 日志、pid-file、video-snapshot（`?snapshot=1` 调 ffmpeg
+  截一帧 JPEG，需系统有 ffmpeg）。
+
+## 未实现 / 已知差距（明说）
+- LuCI 界面：无（用 uci 配置 + init 脚本）。
+- DLNA DMC（投屏控制端）：`--dlna-dmc` 只解析不生效；
+  DMS 事件推送、Search、分页简版。
+- HDHomeRun UDP 发现回复不带 BASE_URL/LINEUP_URL tag，
+  非 80 端口时客户端自动发现可能连不上（手动加 discover.json 可用）。
+- https 上游（清单/EPG/反代）靠系统 curl/wget，无则不可用；
+  https 反代为缓冲转发非流式。
+- RTSP STUN：`--rtsp-stun-server` 解析兼容，穿透以 x-NAT 为主路径。
+- 播放器页为简版（无 mpegts.js MSE 集成、无 EPG 节目单展示）。
+- 多 worker 进程模型：`--workers` 接受但忽略（线程模型）。
+- `MSG_ZEROCOPY`、access-log 文件输出（只解析）、log-format 定制：无。
+- 华为 FCC、FEC、RTSP 回看均无真实线路实测（见各节标注）。
+
+## 构建与测试
 
 ```sh
 cd rust
@@ -81,55 +111,25 @@ cargo build --release
 ```
 
 aarch64 musl 静态二进制与 apk 由 CI 构建
-（`.github/workflows/rust-mvp.yml`）：push 到 `rust-mvp` 分支自动
-跑测试、构建 x86_64 与 aarch64 二进制并打 apk，产物在
-Actions artifact 里。不要在 OpenWrt buildroot 里现编 Rust。
+（`.github/workflows/rust-mvp.yml`），arch `aarch64_cortex-a53`。
+不要在 OpenWrt buildroot 里现编 Rust。
 
-## 光猫上并排测试（5141）
-
-融合层（iptv-v2 l3_fusion：pon0.2802 业务 / pon0.80 组播、DHCP、
-omcproxy）与 http_proxy 端口解耦，所以 Rust 版听 5141 与 C 版 5140
-并排跑不冲突。注意 **FCC 监听端口段不要与 C 版撞**：C 版用
-40000-40100，Rust 版默认配置给 40100-40200。
-
-装 apk（从 CI artifact 下载后传到光猫）：
+## 光猫并排测试（5141）
 
 ```sh
 apk add --allow-untrusted ./rtp2httpd-rs-*.apk
 uci set rtp2httpd-rs.main.disabled='0'
-# 按需改监听/上游网卡（默认 listen 5141、组播 pon0.80、FCC pon0.2802）
 uci commit rtp2httpd-rs
 /etc/init.d/rtp2httpd-rs enable
 /etc/init.d/rtp2httpd-rs start
 ```
 
-或不用 apk，直接跑静态二进制：
+默认 listen 5141、组播 pon0.80、FCC/RTSP pon0.2802、
+FCC 端口段 40100-40200（避开 C 版 40000-40100）。
+验证：`http://192.168.0.1:5141/status`、`/player`；
+播放器订 5141 清单与 C 版 5140 对比换台/缩略图/占用。
 
-```sh
-./rtp2httpd-rs -C --listen 192.168.0.1 5141 \
-  --upstream-interface pon0.2802 \
-  --upstream-interface-fcc pon0.2802 \
-  --upstream-interface-multicast pon0.80 \
-  --fcc-listen-port-range 40100-40200 \
-  --mcast-rejoin-interval 30 \
-  --maxclients 32 \
-  --udp-rcvbuf-size 1048576 \
-  --status-page-path /status
-```
-
-验证：浏览器开 `http://192.168.0.1:5141/status`；播放器把清单里
-5140 换成 5141 播一个带 `?fcc=124.132.240.66:15970` 的频道，
-看换台速度和日志里的 FCC 状态（requested → unicast-active →
-mcast-requested → handoff done），与 C 版同频道对比首帧/换台/CPU/内存。
-
-## 两种接法
-
-1. **并排测试**：Rust 版听 5141，C 版 5140 不动，清单地址改端口
-   即可对比；出问题停掉 Rust 版即可，零风险。
-2. **正式接管**：停掉 C 版实例（`uci set rtp2httpd.iptv_v2.enabled='0'`
-   或对应实例停用），Rust 版改听 5140
-   （`uci set rtp2httpd-rs.main.listen='192.168.0.1:5140'`），
-   清单不用改；FCC 端口段此时可改回 40000-40100。
-
-卸载/回滚：`apk del rtp2httpd-rs`（配置在 `/etc/config/rtp2httpd-rs`，
-按 apk 惯例可能保留，手动删即可），C 版不受影响。
+正式接管：停 C 版实例后 Rust 版改听 5140
+（`uci set rtp2httpd-rs.main.listen='192.168.0.1:5140'`），
+清单不用改，FCC 端口段可改回 40000-40100。
+卸载/回滚：`apk del rtp2httpd-rs`，C 版不受影响。

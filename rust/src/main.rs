@@ -28,8 +28,8 @@ fn main() {
         cfg.fcc_interface(),
         cfg.maxclients
     ));
-    if cfg.upstream_interface_rtsp.is_some() || cfg.rtsp_user_agent.is_some() {
-        log("note: RTSP options accepted but RTSP is not implemented in the MVP");
+    if let Some(pid_file) = &cfg.pid_file {
+        let _ = std::fs::write(pid_file, format!("{}\n", std::process::id()));
     }
     let cfg = Arc::new(cfg);
     let manager = Arc::new(Manager::new(cfg.clone()));

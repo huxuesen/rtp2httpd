@@ -1,4 +1,7 @@
-//! Minimal HTTP/1.1 server: /rtp/, /udp/, status page, /playlist.m3u.
+//! HTTP/1.1 server: /rtp/ /udp/ /rtsp/ /http/ streams, named services
+//! from the playlist, /playlist.m3u, /epg.xml(.gz), player + status
+//! pages, HDHomeRun and DLNA endpoints. Thread per client; bounded
+//! queues so slow/thumbnail-probing clients never stall others.
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
@@ -6,27 +9,38 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::channel::{log, ChannelKey, Manager};
+use crate::channel::{log, ChannelKey, ChannelSource, FccKind, Manager, Subscription};
 use crate::config::Config;
-use crate::m3u;
+use crate::discovery::{self, ChannelInfo as DiscChannel};
+use crate::playlist::{url_decode, PlaylistStore, Upstream};
+
+pub struct Server {
+    pub cfg: Arc<Config>,
+    pub manager: Arc<Manager>,
+    pub playlist: Arc<PlaylistStore>,
+}
 
 pub fn serve(cfg: Arc<Config>, manager: Arc<Manager>) -> Result<(), String> {
+    let playlist = PlaylistStore::new(cfg.clone());
+    let server = Arc::new(Server {
+        cfg: cfg.clone(),
+        manager,
+        playlist,
+    });
+    crate::discovery_service::start(server.clone());
     let mut handles = Vec::new();
     for addr in &cfg.listen {
-        let listener = TcpListener::bind(addr)
-            .map_err(|e| format!("bind {addr}: {e}"))?;
+        let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;
         log(&format!("listening on http://{addr}"));
-        let cfg = cfg.clone();
-        let manager = manager.clone();
+        let server = server.clone();
         handles.push(std::thread::spawn(move || {
             for stream in listener.incoming() {
                 match stream {
                     Ok(s) => {
-                        let cfg = cfg.clone();
-                        let manager = manager.clone();
+                        let server = server.clone();
                         let _ = std::thread::Builder::new()
                             .stack_size(1024 * 1024)
-                            .spawn(move || handle_client(s, cfg, manager));
+                            .spawn(move || handle_client(s, server));
                     }
                     Err(e) => log(&format!("accept error: {e}")),
                 }
@@ -44,26 +58,38 @@ struct Request {
     path: String,
     query: String,
     host: Option<String>,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Request {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
 }
 
 fn read_request(stream: &mut TcpStream) -> Option<Request> {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .ok();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
     let mut buf = Vec::with_capacity(4096);
-    let mut chunk = [0u8; 2048];
-    loop {
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 16384 {
-            break;
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > 32768 {
+            return None;
         }
         match stream.read(&mut chunk) {
-            Ok(0) => break,
+            Ok(0) => return None,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
             Err(_) => return None,
         }
-    }
-    let text = String::from_utf8_lossy(&buf);
-    let mut lines = text.lines();
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+    let mut lines = head.lines();
     let first = lines.next()?;
     let mut parts = first.split_whitespace();
     let method = parts.next()?.to_string();
@@ -72,23 +98,45 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
         Some((p, q)) => (p.to_string(), q.to_string()),
         None => (target, String::new()),
     };
+    let mut headers = Vec::new();
     let mut host = None;
+    let mut content_length = 0usize;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("host") {
-                host = Some(v.trim().to_string());
+            let (k, v) = (k.trim().to_string(), v.trim().to_string());
+            if k.eq_ignore_ascii_case("host") {
+                host = Some(v.clone());
             }
+            if k.eq_ignore_ascii_case("content-length") {
+                content_length = v.parse().unwrap_or(0);
+            }
+            headers.push((k, v));
         }
     }
+    let mut body = buf[head_end..].to_vec();
+    while body.len() < content_length.min(1 << 20) {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => body.extend_from_slice(&chunk[..n]),
+            Err(_) => break,
+        }
+    }
+    body.truncate(content_length);
     Some(Request {
         method,
         path,
         query,
         host,
+        headers,
+        body,
     })
 }
 
-fn query_param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+pub fn query_param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
     query.split('&').find_map(|pair| {
         let (k, v) = pair.split_once('=')?;
         if k == name {
@@ -99,19 +147,84 @@ fn query_param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
-fn respond_text(stream: &mut TcpStream, status: u16, reason: &str, content_type: &str, body: &str) {
-    let resp = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n{body}",
+fn respond(
+    stream: &mut TcpStream,
+    cfg: &Config,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+    head_only: bool,
+) {
+    let cors = cfg
+        .cors_allow_origin
+        .as_deref()
+        .unwrap_or("*");
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: {cors}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.write_all(head.as_bytes());
+    if !head_only {
+        let _ = stream.write_all(body);
+    }
+}
+
+fn respond_text(
+    stream: &mut TcpStream,
+    cfg: &Config,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &str,
+    head_only: bool,
+) {
+    respond(stream, cfg, status, reason, content_type, body.as_bytes(), head_only)
 }
 
 fn json_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-fn handle_client(mut stream: TcpStream, cfg: Arc<Config>, manager: Arc<Manager>) {
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn base_url(req: &Request, cfg: &Config) -> String {
+    if cfg.use_relative_path_in_m3u {
+        return String::new();
+    }
+    if let Some(h) = &cfg.hostname {
+        return format!("http://{h}");
+    }
+    let host = req
+        .host
+        .clone()
+        .unwrap_or_else(|| cfg.listen[0].to_string());
+    format!("http://{host}")
+}
+
+fn disc_channels(server: &Server, req: &Request) -> Vec<DiscChannel> {
+    let base = base_url(req, &server.cfg);
+    server
+        .playlist
+        .snapshot()
+        .services
+        .iter()
+        .map(|s| DiscChannel {
+            name: s.display_name.clone(),
+            group_title: s.group.clone(),
+            url: format!("{base}/{}", crate::playlist::url_encode(&s.name)),
+            logo: s.logo.clone(),
+        })
+        .collect()
+}
+
+fn handle_client(mut stream: TcpStream, server: Arc<Server>) {
+    let cfg = &server.cfg;
     let peer = stream
         .peer_addr()
         .map(|a| a.to_string())
@@ -119,235 +232,957 @@ fn handle_client(mut stream: TcpStream, cfg: Arc<Config>, manager: Arc<Manager>)
     let Some(req) = read_request(&mut stream) else {
         return;
     };
-    if req.method != "GET" && req.method != "HEAD" {
-        respond_text(&mut stream, 405, "Method Not Allowed", "text/plain", "GET only\n");
+    let head_only = req.method == "HEAD";
+    if req.method != "GET" && !head_only && req.method != "POST" && req.method != "SUBSCRIBE"
+        && req.method != "UNSUBSCRIBE"
+    {
+        respond_text(&mut stream, cfg, 405, "Method Not Allowed", "text/plain", "GET only\n", false);
         return;
     }
-
-    if req.path == cfg.status_page_path || req.path == "/status" {
-        let channels = manager.status();
-        let mut body = String::from("{\n  \"version\": \"");
-        body.push_str(crate::config::VERSION);
-        body.push_str("\",\n  \"clients\": ");
-        body.push_str(&manager.total_clients.load(Ordering::Relaxed).to_string());
-        body.push_str(",\n  \"channels\": [");
-        for (i, c) in channels.iter().enumerate() {
-            if i > 0 {
-                body.push(',');
+    // r2h-token auth (query param or header), C version compatible.
+    if let Some(token) = &cfg.r2h_token {
+        let given = query_param(&req.query, "r2h-token")
+            .map(|s| url_decode(s))
+            .or_else(|| req.header("x-r2h-token").map(|s| s.to_string()));
+        if given.as_deref() != Some(token.as_str()) {
+            respond_text(&mut stream, cfg, 403, "Forbidden", "text/plain", "bad r2h-token\n", head_only);
+            return;
+        }
+    }
+    if cfg.xff {
+        if let Some(xff) = req.header("x-forwarded-for") {
+            log(&format!("request from {peer} xff={xff} {} {}", req.method, req.path));
+        }
+    }
+    // app-path-prefix mount point
+    let path = if !cfg.app_path_prefix.is_empty() {
+        match req.path.strip_prefix(&cfg.app_path_prefix) {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+                if rest.is_empty() { "/".to_string() } else { rest.to_string() }
             }
-            body.push_str(&format!(
-                "\n    {{\"group\": \"{}\", \"port\": {}, \"clients\": {}, \"packets_in\": {}, \"bytes_in\": {}, \"bytes_out\": {}, \"dropped_slow\": {}, \"fcc_state\": \"{}\", \"uptime_secs\": {}}}",
-                c.group,
-                c.port,
-                c.clients,
-                c.packets_in,
-                c.bytes_in,
-                c.bytes_out,
-                c.dropped_slow,
-                json_escape(&c.fcc_state),
-                c.uptime_secs
-            ));
+            _ => req.path.clone(),
         }
-        if !channels.is_empty() {
-            body.push_str("\n  ");
-        }
-        body.push_str("]\n}\n");
-        respond_text(&mut stream, 200, "OK", "application/json", &body);
-        return;
-    }
+    } else {
+        req.path.clone()
+    };
+    let player_path = cfg
+        .player_page_path
+        .clone()
+        .unwrap_or_else(|| "/player".to_string());
 
-    if req.path == "/playlist.m3u" {
-        match &cfg.m3u_url {
-            None => respond_text(
-                &mut stream,
-                404,
-                "Not Found",
-                "text/plain",
-                "no upstream playlist configured (start with --m3u-url <url>)\n",
-            ),
-            Some(url) => match m3u::fetch_http(url) {
-                Ok(text) => {
-                    let host = req
-                        .host
-                        .clone()
-                        .unwrap_or_else(|| cfg.listen[0].to_string());
-                    let rewritten = m3u::rewrite_m3u(&text, &format!("http://{host}"));
-                    respond_text(
-                        &mut stream,
-                        200,
-                        "OK",
-                        "audio/x-mpegurl; charset=utf-8",
-                        &rewritten,
-                    );
-                }
-                Err(e) => {
-                    log(&format!("playlist fetch failed: {e}"));
-                    respond_text(
-                        &mut stream,
-                        502,
-                        "Bad Gateway",
-                        "text/plain",
-                        &format!("failed to fetch upstream playlist: {e}\n"),
-                    );
-                }
-            },
+    // --- status page (HTML, or JSON with ?format=json / Accept) ---
+    if path == cfg.status_page_path || path == "/status" || path == "/api/status" {
+        let want_json = path == "/api/status"
+            || query_param(&req.query, "format") == Some("json")
+            || req
+                .header("accept")
+                .map(|a| a.contains("application/json"))
+                .unwrap_or(false);
+        if want_json {
+            let body = status_json(&server);
+            respond_text(&mut stream, cfg, 200, "OK", "application/json", &body, head_only);
+        } else {
+            let body = status_html(&server);
+            respond_text(&mut stream, cfg, 200, "OK", "text/html; charset=utf-8", &body, head_only);
         }
         return;
     }
 
-    if req.path == "/" {
+    // --- player page ---
+    if path == player_path || path == "/player" {
+        let body = player_html(&server, &req);
+        respond_text(&mut stream, cfg, 200, "OK", "text/html; charset=utf-8", &body, head_only);
+        return;
+    }
+
+    // --- playlist ---
+    if path == "/playlist.m3u" || path == "/playlist" {
+        if server.playlist.is_empty() && cfg.m3u_url.is_none() && cfg.inline_m3u.is_none() {
+            respond_text(
+                &mut stream, cfg, 404, "Not Found", "text/plain",
+                "no playlist configured (start with --external-m3u <url> or [services] in config)\n",
+                head_only,
+            );
+            return;
+        }
+        // First request may race the background fetch; try once inline.
+        if server.playlist.is_empty() {
+            server.playlist.refresh_now();
+        }
+        let pl = server.playlist.snapshot();
+        let base = base_url(&req, cfg);
+        let body = pl.render(&base, cfg.r2h_token.as_deref());
         respond_text(
-            &mut stream,
-            200,
-            "OK",
-            "text/plain; charset=utf-8",
-            &format!(
-                "{}\n\nEndpoints:\n  /rtp/<multicast-ip>:<port>[?fcc=<ip>:<port>]\n  /udp/<ip>:<port>\n  {}\n  /playlist.m3u\n",
-                crate::config::VERSION,
-                cfg.status_page_path
-            ),
+            &mut stream, cfg, 200, "OK", "audio/x-mpegurl; charset=utf-8", &body, head_only,
         );
         return;
     }
 
-    let rest = req
-        .path
-        .strip_prefix("/rtp/")
-        .or_else(|| req.path.strip_prefix("/udp/"));
-    let Some(rest) = rest else {
-        respond_text(&mut stream, 404, "Not Found", "text/plain", "not found\n");
+    // --- EPG ---
+    if path == "/epg.xml" || path == "/epg.xml.gz" {
+        match server.playlist.epg(path.ends_with(".gz")) {
+            Ok((bytes, ct)) => respond(&mut stream, cfg, 200, "OK", &ct, &bytes, head_only),
+            Err(e) => respond_text(
+                &mut stream, cfg, 502, "Bad Gateway", "text/plain",
+                &format!("EPG unavailable: {e}\n"), head_only,
+            ),
+        }
         return;
-    };
+    }
+
+    // --- HDHomeRun ---
+    if cfg.hdhomerun {
+        let base = base_url(&req, cfg);
+        let uuid = discovery::device_uuid(
+            cfg.lan_device_id.as_deref().unwrap_or("rtp2httpd-rs"),
+        );
+        match path.as_str() {
+            "/discover.json" => {
+                let body = discovery::hdhomerun_discover_json(
+                    &base,
+                    &cfg.friendly_name(),
+                    &discovery::hdhomerun_device_id(),
+                );
+                respond_text(&mut stream, cfg, 200, "OK", "application/json", &body, head_only);
+                return;
+            }
+            "/lineup.json" => {
+                let body = discovery::hdhomerun_lineup_json(&disc_channels(&server, &req));
+                respond_text(&mut stream, cfg, 200, "OK", "application/json", &body, head_only);
+                return;
+            }
+            "/lineup_status.json" => {
+                respond_text(
+                    &mut stream, cfg, 200, "OK", "application/json",
+                    &discovery::hdhomerun_lineup_status_json(),
+                    head_only,
+                );
+                return;
+            }
+            "/lineup.post" => {
+                respond_text(&mut stream, cfg, 200, "OK", "text/plain", "", head_only);
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    // --- DLNA DMS ---
+    if cfg.dlna_dms {
+        let base = base_url(&req, cfg);
+        let uuid = discovery::device_uuid(
+            cfg.lan_device_id.as_deref().unwrap_or("rtp2httpd-rs"),
+        );
+        if path == "/dlna/device.xml" || path == "/dlna/description.xml" || path == "/description.xml" {
+            let body = discovery::dlna_description_xml(&base, &cfg.friendly_name(), &uuid);
+            respond_text(&mut stream, cfg, 200, "OK", "text/xml; charset=utf-8", &body, head_only);
+            return;
+        }
+        if path == "/dlna/ContentDirectory.xml" || path == "/dlna/ConnectionManager.xml" {
+            let body = discovery::dlna_scpd_xml(path.contains("ContentDirectory"));
+            respond_text(&mut stream, cfg, 200, "OK", "text/xml; charset=utf-8", &body, head_only);
+            return;
+        }
+        if path.starts_with("/dlna/control/") {
+            let object_id = extract_xml_tag(&req.body, "ObjectID")
+                .unwrap_or_else(|| "0".to_string());
+            let body = discovery::dlna_browse_response(&disc_channels(&server, &req), &object_id);
+            respond_text(&mut stream, cfg, 200, "OK", "text/xml; charset=utf-8", &body, head_only);
+            return;
+        }
+        if path.starts_with("/dlna/event/") {
+            // Accept subscriptions, no events pushed (simplified DMS).
+            let head = "HTTP/1.1 200 OK\r\nSID: uuid:rtp2httpd-rs\r\nTIMEOUT: Second-1800\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(head.as_bytes());
+            return;
+        }
+    }
+
+    if path == "/" {
+        if !server.playlist.is_empty() || cfg.m3u_url.is_some() {
+            let body = player_html(&server, &req);
+            respond_text(&mut stream, cfg, 200, "OK", "text/html; charset=utf-8", &body, head_only);
+        } else {
+            respond_text(
+                &mut stream, cfg, 200, "OK", "text/plain; charset=utf-8",
+                &format!(
+                    "{}\n\nEndpoints:\n  /rtp/<multicast-ip>:<port>[?fcc=<ip>:<port>]\n  /udp/<ip>:<port>\n  /rtsp/<host>:<port>/<path>\n  /http/<host>/<path>\n  {}\n  {}\n  /playlist.m3u\n  /epg.xml\n",
+                    crate::config::VERSION, cfg.status_page_path, player_path
+                ),
+                head_only,
+            );
+        }
+        return;
+    }
+
+    // --- direct stream URLs ---
+    if cfg.udpxy {
+        if let Some(rest) = path.strip_prefix("/rtp/").or_else(|| path.strip_prefix("/udp/")) {
+            stream_rtp(&mut stream, &server, &req, rest, &peer, head_only);
+            return;
+        }
+        if let Some(rest) = path.strip_prefix("/rtsp/") {
+            let url = format!("rtsp://{rest}");
+            stream_source(
+                &mut stream, &server, &req,
+                ChannelSource::Rtsp { url, query: req.query.clone() },
+                &peer, head_only,
+            );
+            return;
+        }
+        if let Some(rest) = path.strip_prefix("/http/") {
+            let url = format!("http://{rest}");
+            proxy_http(&mut stream, &server, &req, &url, head_only);
+            return;
+        }
+        if let Some(rest) = path.strip_prefix("/https/") {
+            let url = format!("https://{rest}");
+            proxy_http(&mut stream, &server, &req, &url, head_only);
+            return;
+        }
+    }
+
+    // --- HDHomeRun auto/v<guide number> ---
+    if cfg.hdhomerun {
+        if let Some(num) = path.strip_prefix("/auto/v") {
+            if let Ok(n) = num.parse::<usize>() {
+                let pl = server.playlist.snapshot();
+                if n >= 1 && n <= pl.services.len() {
+                    let svc = &pl.services[n - 1];
+                    match &svc.upstream {
+                        Upstream::Rtp { addr, query } => {
+                            let merged = merge_query(query, &req.query);
+                            let fake = Request {
+                                method: req.method.clone(),
+                                path: req.path.clone(),
+                                query: merged,
+                                host: req.host.clone(),
+                                headers: req.headers.clone(),
+                                body: Vec::new(),
+                            };
+                            stream_rtp(&mut stream, &server, &fake, addr, &peer, head_only);
+                        }
+                        Upstream::Rtsp { url } => {
+                            stream_source(
+                                &mut stream, &server, &req,
+                                ChannelSource::Rtsp { url: url.clone(), query: req.query.clone() },
+                                &peer, head_only,
+                            );
+                        }
+                        Upstream::Http { url } => {
+                            proxy_http(&mut stream, &server, &req, url, head_only);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        if path == "/device.xml" {
+            let base = base_url(&req, cfg);
+            let uuid = discovery::device_uuid(
+                cfg.lan_device_id.as_deref().unwrap_or("rtp2httpd-rs"),
+            );
+            let body = discovery::dlna_description_xml(&base, &cfg.friendly_name(), &uuid);
+            respond_text(&mut stream, cfg, 200, "OK", "text/xml; charset=utf-8", &body, head_only);
+            return;
+        }
+    }
+
+    // --- named service from playlist ---
+    let name = url_decode(path.trim_start_matches('/'));
+    let pl = server.playlist.snapshot();
+    if let Some(svc) = pl.find(&name) {
+        match &svc.upstream {
+            Upstream::Rtp { addr, query } => {
+                // Request query (catchup etc.) merges over configured.
+                let merged = merge_query(query, &req.query);
+                let fake = Request {
+                    method: req.method.clone(),
+                    path: req.path.clone(),
+                    query: merged,
+                    host: req.host.clone(),
+                    headers: req.headers.clone(),
+                    body: Vec::new(),
+                };
+                stream_rtp(&mut stream, &server, &fake, addr, &peer, head_only);
+            }
+            Upstream::Rtsp { url } => {
+                stream_source(
+                    &mut stream, &server, &req,
+                    ChannelSource::Rtsp { url: url.clone(), query: req.query.clone() },
+                    &peer, head_only,
+                );
+            }
+            Upstream::Http { url } => {
+                let mut url = url.clone();
+                if !req.query.is_empty() {
+                    url.push(if url.contains('?') { '&' } else { '?' });
+                    url.push_str(&req.query);
+                }
+                proxy_http(&mut stream, &server, &req, &url, head_only);
+            }
+        }
+        return;
+    }
+
+    respond_text(&mut stream, cfg, 404, "Not Found", "text/plain", "not found\n", head_only);
+}
+
+fn merge_query(base: &str, extra: &str) -> String {
+    // extra wins on duplicate keys
+    let extra_keys: Vec<&str> = extra
+        .split('&')
+        .filter_map(|p| p.split_once('=').map(|(k, _)| k))
+        .collect();
+    let mut parts: Vec<String> = base
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .filter(|p| {
+            let k = p.split_once('=').map(|(k, _)| k).unwrap_or(p);
+            !extra_keys.contains(&k)
+        })
+        .map(|s| s.to_string())
+        .collect();
+    if !extra.is_empty() {
+        parts.push(extra.to_string());
+    }
+    parts.join("&")
+}
+
+fn extract_xml_tag(body: &[u8], tag: &str) -> Option<String> {
+    let text = String::from_utf8_lossy(body);
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = text.find(&open)? + open.len();
+    let end = text[start..].find(&close)? + start;
+    Some(text[start..end].trim().to_string())
+}
+
+fn stream_rtp(
+    stream: &mut TcpStream,
+    server: &Server,
+    req: &Request,
+    rest: &str,
+    peer: &str,
+    head_only: bool,
+) {
+    let cfg = &server.cfg;
     let rest = rest.strip_suffix('/').unwrap_or(rest);
-    // Port defaults to 1234 when omitted, same as the C version.
     let (ip_str, port_str) = match rest.rsplit_once(':') {
         Some((ip, port)) => (ip, port),
         None => (rest, "1234"),
     };
     let (Ok(group), Ok(port)) = (ip_str.parse::<Ipv4Addr>(), port_str.parse::<u16>()) else {
-        respond_text(
-            &mut stream,
-            400,
-            "Bad Request",
-            "text/plain",
-            "invalid ip or port\n",
-        );
+        respond_text(stream, cfg, 400, "Bad Request", "text/plain", "invalid ip or port\n", head_only);
         return;
     };
-
-    // FCC parameters.
-    let mut fcc_server: Option<SocketAddrV4> = None;
-    if let Some(fcc) = query_param(&req.query, "fcc") {
-        match query_param(&req.query, "fcc-type") {
-            Some("huawei") => {
-                log("fcc-type=huawei is not implemented in the Rust MVP; falling back to pure multicast");
+    let mut fcc: Option<(SocketAddrV4, FccKind)> = None;
+    if let Some(fcc_param) = query_param(&req.query, "fcc") {
+        let kind = match query_param(&req.query, "fcc-type") {
+            Some("huawei") => FccKind::Huawei,
+            _ => FccKind::Telecom,
+        };
+        match fcc_param.parse::<SocketAddr>() {
+            Ok(SocketAddr::V4(v4)) => fcc = Some((v4, kind)),
+            _ => {
+                respond_text(
+                    stream, cfg, 400, "Bad Request", "text/plain",
+                    "invalid fcc parameter, expected fcc=<ipv4>:<port>\n", head_only,
+                );
+                return;
             }
-            // Any non-huawei value (including typos) means telecom/ZTE,
-            // same as the C version.
-            Some(_) | None => match fcc.parse::<SocketAddr>() {
-                Ok(SocketAddr::V4(v4)) => fcc_server = Some(v4),
-                _ => {
-                    respond_text(
-                        &mut stream,
-                        400,
-                        "Bad Request",
-                        "text/plain",
-                        "invalid fcc parameter, expected fcc=<ipv4>:<port>\n",
-                    );
-                    return;
-                }
-            },
         }
     }
+    let fec_port = query_param(&req.query, "fec").and_then(|v| v.parse::<u16>().ok());
+    let source = ChannelSource::Rtp {
+        key: ChannelKey { group, port },
+        fcc,
+        fec_port,
+    };
+    stream_source(stream, server, req, source, peer, head_only);
+}
 
-    // HEAD: headers only, does not occupy a client slot (C version too).
-    if req.method == "HEAD" {
-        let headers = "HTTP/1.1 200 OK\r\n\
-                       Content-Type: video/mp2t\r\n\
-                       Connection: close\r\n\r\n";
+fn stream_source(
+    stream: &mut TcpStream,
+    server: &Server,
+    req: &Request,
+    source: ChannelSource,
+    peer: &str,
+    head_only: bool,
+) {
+    let cfg = &server.cfg;
+    if head_only {
+        // Headers only, no client slot (C version too). Fast path for
+        // player thumbnail/probe requests.
+        let cors = cfg.cors_allow_origin.as_deref().unwrap_or("*");
+        let headers = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nAccess-Control-Allow-Origin: {cors}\r\nConnection: close\r\n\r\n"
+        );
         let _ = stream.write_all(headers.as_bytes());
         return;
     }
-
-    let key = ChannelKey { group, port };
-    let sub = match manager.subscribe(key, fcc_server) {
+    let label = source.label();
+    let sub = match server.manager.subscribe_source(source) {
         Ok(s) => s,
         Err(e) => {
-            respond_text(
-                &mut stream,
-                503,
-                "Service Unavailable",
-                "text/plain",
-                &format!("{e}\n"),
-            );
+            respond_text(stream, cfg, 503, "Service Unavailable", "text/plain", &format!("{e}\n"), false);
             return;
         }
     };
-    log(&format!(
-        "client {peer} -> {}:{} (fcc: {})",
-        group,
-        port,
-        fcc_server
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| "none".to_string())
-    ));
+    log(&format!("client {peer} -> {label}"));
+    let snapshot = cfg.video_snapshot
+        && (query_param(&req.query, "snapshot") == Some("1")
+            || req.header("x-request-snapshot").is_some());
+    if snapshot {
+        serve_snapshot(stream, server, &sub);
+        server.manager.unsubscribe(&sub);
+        return;
+    }
+    serve_ts(stream, server, &sub, peer, &label);
+    server.manager.unsubscribe(&sub);
+}
 
-    // Lazy headers, like the C version: only send 200 once the first
-    // media payload arrives; if nothing shows up, answer 503 so the
-    // player can retry instead of hanging on a dead channel.
+fn serve_ts(stream: &mut TcpStream, server: &Server, sub: &Subscription, peer: &str, label: &str) {
+    let cfg = &server.cfg;
+    // Lazy headers: 200 only once first media arrives; 503 if the
+    // channel is dead so players retry instead of hanging.
     let first = match sub.rx.recv_timeout(Duration::from_secs(5)) {
         Ok(p) => p,
         Err(_) => {
             respond_text(
-                &mut stream,
-                503,
-                "Service Unavailable",
-                "text/plain",
-                "no stream data (channel unavailable or FCC/multicast not flowing)\n",
+                stream, cfg, 503, "Service Unavailable", "text/plain",
+                "no stream data (channel unavailable or FCC/multicast not flowing)\n", false,
             );
-            manager.unsubscribe(&sub);
             return;
         }
     };
-    let headers = "HTTP/1.1 200 OK\r\n\
-                   Content-Type: video/mp2t\r\n\
-                   Cache-Control: no-cache\r\n\
-                   Access-Control-Allow-Origin: *\r\n\
-                   Connection: close\r\n\r\n";
-    if stream.write_all(headers.as_bytes()).is_err()
-        || stream.write_all(&first).is_err()
-    {
-        manager.unsubscribe(&sub);
+    let cors = cfg.cors_allow_origin.as_deref().unwrap_or("*");
+    let headers = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: {cors}\r\nConnection: close\r\n\r\n"
+    );
+    stream.set_nodelay(true).ok();
+    stream.set_write_timeout(Some(Duration::from_secs(10))).ok();
+    if stream.write_all(headers.as_bytes()).is_err() || stream.write_all(&first).is_err() {
         return;
     }
-    stream.set_nodelay(true).ok();
     let mut sent: u64 = first.len() as u64;
+    // Coalesce queued payloads into fewer, larger writes: thumbnail
+    // probing opens many channels at once, syscall count matters.
+    let mut batch: Vec<u8> = Vec::with_capacity(256 * 1024);
     loop {
         match sub.rx.recv_timeout(Duration::from_secs(1)) {
             Ok(payload) => {
-                if stream.write_all(&payload).is_err() {
+                batch.clear();
+                batch.extend_from_slice(&payload);
+                while batch.len() < 256 * 1024 {
+                    match sub.rx.try_recv() {
+                        Ok(p) => batch.extend_from_slice(&p),
+                        Err(_) => break,
+                    }
+                }
+                if stream.write_all(&batch).is_err() {
                     break;
                 }
-                sent += payload.len() as u64;
+                sent += batch.len() as u64;
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if !sub.channel.alive.load(Ordering::Relaxed) {
                     break;
                 }
-                // Probe for a disconnected client with a zero-length
-                // write is unreliable; rely on write errors when data
-                // flows and on the channel ending.
-                continue;
+                if client_gone(stream) {
+                    break;
+                }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
     log(&format!(
-        "client {peer} disconnected from {}:{} after {} bytes (dropped_slow={})",
-        group,
-        port,
-        sent,
+        "client {peer} disconnected from {label} after {sent} bytes (dropped_slow={})",
         sub.dropped.load(Ordering::Relaxed)
     ));
-    manager.unsubscribe(&sub);
+}
+
+/// Non-destructive disconnect probe: MSG_PEEK with a 1-byte buffer on a
+/// temporarily nonblocking socket. Ok(0) = peer closed.
+fn client_gone(stream: &TcpStream) -> bool {
+    use std::os::unix::io::AsRawFd;
+    let fd = stream.as_raw_fd();
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 {
+            return false;
+        }
+        libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        let mut byte = [0u8; 1];
+        let n = libc::recv(
+            fd,
+            byte.as_mut_ptr() as *mut libc::c_void,
+            1,
+            libc::MSG_PEEK,
+        );
+        let err = std::io::Error::last_os_error();
+        libc::fcntl(fd, libc::F_SETFL, flags);
+        if n == 0 {
+            return true;
+        }
+        if n < 0
+            && err.kind() != std::io::ErrorKind::WouldBlock
+            && err.raw_os_error() != Some(libc::EAGAIN)
+        {
+            return true;
+        }
+        false
+    }
+}
+
+fn serve_snapshot(stream: &mut TcpStream, server: &Server, sub: &Subscription) {
+    let cfg = &server.cfg;
+    let ffmpeg = cfg.ffmpeg_path.clone().unwrap_or_else(|| "ffmpeg".to_string());
+    // Collect up to ~3s / 4MB of TS, then extract one frame.
+    let mut ts: Vec<u8> = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while ts.len() < 4 * 1024 * 1024 && std::time::Instant::now() < deadline {
+        match sub.rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(p) => ts.extend_from_slice(&p),
+            Err(_) => {
+                if !ts.is_empty() {
+                    break;
+                }
+            }
+        }
+        if ts.len() > 512 * 1024 {
+            break;
+        }
+    }
+    if ts.is_empty() {
+        respond_text(stream, cfg, 503, "Service Unavailable", "text/plain", "no stream data for snapshot\n", false);
+        return;
+    }
+    let mut args: Vec<String> = cfg
+        .ffmpeg_args
+        .split_whitespace()
+        .map(|s| s.to_string())
+        .collect();
+    args.extend(
+        ["-i", "pipe:0", "-frames:v", "1", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"]
+            .iter()
+            .map(|s| s.to_string()),
+    );
+    let child = std::process::Command::new(&ffmpeg)
+        .args(&args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    let mut child = match child {
+        Ok(c) => c,
+        Err(e) => {
+            respond_text(
+                stream, cfg, 503, "Service Unavailable", "text/plain",
+                &format!("ffmpeg unavailable ({ffmpeg}): {e}\n"), false,
+            );
+            return;
+        }
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&ts);
+    }
+    match child.wait_with_output() {
+        Ok(out) if out.status.success() && out.stdout.starts_with(&[0xFF, 0xD8]) => {
+            respond(stream, cfg, 200, "OK", "image/jpeg", &out.stdout, false);
+        }
+        _ => respond_text(
+            stream, cfg, 503, "Service Unavailable", "text/plain",
+            "snapshot conversion failed\n", false,
+        ),
+    }
+}
+
+/// HTTP reverse proxy for /http/<host>/<path> and http(s) playlist
+/// entries. Streams the body; rewrites HLS playlists so segment URLs
+/// also go through this proxy (C version http_proxy_rewrite).
+fn proxy_http(stream: &mut TcpStream, server: &Server, req: &Request, url: &str, head_only: bool) {
+    let cfg = &server.cfg;
+    if url.starts_with("https://") {
+        // No TLS stack in-binary; curl/wget fallback, buffered.
+        match crate::m3u::fetch_bytes(url) {
+            Ok(body) => {
+                let ct = guess_content_type(url);
+                let body = maybe_rewrite_hls(&body, url, req, cfg);
+                respond(stream, cfg, 200, "OK", ct, &body, head_only);
+            }
+            Err(e) => respond_text(
+                stream, cfg, 502, "Bad Gateway", "text/plain",
+                &format!("https proxy failed: {e}\n"), head_only,
+            ),
+        }
+        return;
+    }
+    let rest = url.strip_prefix("http://").unwrap_or(url);
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let mut upstream = match TcpStream::connect(authority) {
+        Ok(s) => s,
+        Err(e) => {
+            respond_text(
+                stream, cfg, 502, "Bad Gateway", "text/plain",
+                &format!("connect {authority}: {e}\n"), head_only,
+            );
+            return;
+        }
+    };
+    upstream.set_read_timeout(Some(Duration::from_secs(15))).ok();
+    let ua = cfg
+        .http_proxy_user_agent
+        .clone()
+        .or_else(|| req.header("user-agent").map(|s| s.to_string()))
+        .unwrap_or_else(|| "rtp2httpd-rs".to_string());
+    let mut out_req = format!(
+        "{} {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: {ua}\r\nAccept: */*\r\nConnection: close\r\n",
+        if head_only { "HEAD" } else { "GET" }
+    );
+    if let Some(range) = req.header("range") {
+        out_req.push_str(&format!("Range: {range}\r\n"));
+    }
+    out_req.push_str("\r\n");
+    if upstream.write_all(out_req.as_bytes()).is_err() {
+        return;
+    }
+    // Read response head.
+    let mut buf = Vec::with_capacity(8192);
+    let mut chunk = [0u8; 8192];
+    let head_end = loop {
+        if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+            break pos + 4;
+        }
+        match upstream.read(&mut chunk) {
+            Ok(0) => return,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => return,
+        }
+        if buf.len() > 65536 {
+            return;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+    let is_hls = url.contains(".m3u8")
+        || head.to_ascii_lowercase().contains("mpegurl");
+    let cors = cfg.cors_allow_origin.as_deref().unwrap_or("*");
+    if is_hls && !head_only {
+        // Buffer + rewrite segment URLs.
+        let mut body = buf[head_end..].to_vec();
+        loop {
+            match upstream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => body.extend_from_slice(&chunk[..n]),
+                Err(_) => break,
+            }
+            if body.len() > 8 * 1024 * 1024 {
+                break;
+            }
+        }
+        let body = decode_maybe_chunked(&head, &body);
+        let body = maybe_rewrite_hls(&body, url, req, cfg);
+        respond(stream, cfg, 200, "OK", "application/vnd.apple.mpegurl", &body, false);
+        return;
+    }
+    // Stream through: forward head (strip hop-by-hop), then body.
+    let mut out_head = String::new();
+    for (i, line) in head.lines().enumerate() {
+        if i == 0 {
+            out_head.push_str(line);
+            out_head.push_str("\r\n");
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("connection:")
+            || lower.starts_with("transfer-encoding:")
+            || lower.starts_with("keep-alive:")
+        {
+            continue;
+        }
+        out_head.push_str(line);
+        out_head.push_str("\r\n");
+    }
+    out_head.push_str(&format!(
+        "Access-Control-Allow-Origin: {cors}\r\nConnection: close\r\n\r\n"
+    ));
+    if stream.write_all(out_head.as_bytes()).is_err() || head_only {
+        return;
+    }
+    let chunked = head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked");
+    if chunked {
+        // Dechunk on the fly with a simple state machine over reads.
+        let mut pending = buf[head_end..].to_vec();
+        loop {
+            // Try to emit complete chunks from pending.
+            loop {
+                let Some(nl) = find_subslice(&pending, b"\r\n") else { break };
+                let size = usize::from_str_radix(
+                    String::from_utf8_lossy(&pending[..nl])
+                        .trim()
+                        .split(';')
+                        .next()
+                        .unwrap_or("0"),
+                    16,
+                )
+                .unwrap_or(0);
+                if size == 0 {
+                    return;
+                }
+                if pending.len() < nl + 2 + size + 2 {
+                    break;
+                }
+                if stream.write_all(&pending[nl + 2..nl + 2 + size]).is_err() {
+                    return;
+                }
+                pending.drain(..nl + 2 + size + 2);
+            }
+            match upstream.read(&mut chunk) {
+                Ok(0) => return,
+                Ok(n) => pending.extend_from_slice(&chunk[..n]),
+                Err(_) => return,
+            }
+        }
+    } else {
+        if stream.write_all(&buf[head_end..]).is_err() {
+            return;
+        }
+        loop {
+            match upstream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if stream.write_all(&chunk[..n]).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+fn decode_maybe_chunked(head: &str, body: &[u8]) -> Vec<u8> {
+    if !head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        return body.to_vec();
+    }
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < body.len() {
+        let Some(nl) = find_subslice(&body[pos..], b"\r\n") else { break };
+        let size = usize::from_str_radix(
+            String::from_utf8_lossy(&body[pos..pos + nl])
+                .trim()
+                .split(';')
+                .next()
+                .unwrap_or("0"),
+            16,
+        )
+        .unwrap_or(0);
+        pos += nl + 2;
+        if size == 0 {
+            break;
+        }
+        let end = (pos + size).min(body.len());
+        out.extend_from_slice(&body[pos..end]);
+        pos = end + 2;
+    }
+    out
+}
+
+fn guess_content_type(url: &str) -> &'static str {
+    if url.contains(".m3u8") {
+        "application/vnd.apple.mpegurl"
+    } else if url.contains(".ts") {
+        "video/mp2t"
+    } else if url.contains(".xml") {
+        "application/xml; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+/// Rewrite HLS segment/playlist URLs to go through /http/ proxy.
+fn maybe_rewrite_hls(body: &[u8], url: &str, req: &Request, cfg: &Config) -> Vec<u8> {
+    let text = String::from_utf8_lossy(body);
+    if !text.contains("#EXTM3U") {
+        return body.to_vec();
+    }
+    let base = base_url(req, cfg);
+    let dir = match url.rfind('/') {
+        Some(i) => &url[..i + 1],
+        None => url,
+    };
+    let mut out = String::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            // URI="..." attributes inside tags also need rewriting.
+            out.push_str(&rewrite_uri_attr(line, dir, &base));
+            out.push('\n');
+            continue;
+        }
+        let abs = if t.starts_with("http://") || t.starts_with("https://") {
+            t.to_string()
+        } else if let Some(rest) = t.strip_prefix('/') {
+            // scheme://authority + /path
+            match url.find("://") {
+                Some(i) => match url[i + 3..].find('/') {
+                    Some(j) => format!("{}/{}", &url[..i + 3 + j], rest),
+                    None => format!("{url}/{rest}"),
+                },
+                None => t.to_string(),
+            }
+        } else {
+            format!("{dir}{t}")
+        };
+        out.push_str(&proxy_wrap(&abs, &base));
+        out.push('\n');
+    }
+    out.into_bytes()
+}
+
+fn proxy_wrap(abs_url: &str, base: &str) -> String {
+    if let Some(rest) = abs_url.strip_prefix("http://") {
+        format!("{base}/http/{rest}")
+    } else if let Some(rest) = abs_url.strip_prefix("https://") {
+        format!("{base}/https/{rest}")
+    } else {
+        abs_url.to_string()
+    }
+}
+
+fn rewrite_uri_attr(line: &str, dir: &str, base: &str) -> String {
+    if let Some(i) = line.find("URI=\"") {
+        let rest = &line[i + 5..];
+        if let Some(end) = rest.find('"') {
+            let uri = &rest[..end];
+            let abs = if uri.starts_with("http") {
+                uri.to_string()
+            } else {
+                format!("{dir}{uri}")
+            };
+            return format!("{}URI=\"{}\"{}", &line[..i], proxy_wrap(&abs, base), &rest[end + 1..]);
+        }
+    }
+    line.to_string()
+}
+
+fn status_json(server: &Server) -> String {
+    let channels = server.manager.status();
+    let mut body = String::from("{\n  \"version\": \"");
+    body.push_str(crate::config::VERSION);
+    body.push_str("\",\n  \"clients\": ");
+    body.push_str(
+        &server
+            .manager
+            .total_clients
+            .load(Ordering::Relaxed)
+            .to_string(),
+    );
+    body.push_str(",\n  \"channels\": [");
+    for (i, c) in channels.iter().enumerate() {
+        if i > 0 {
+            body.push(',');
+        }
+        body.push_str(&format!(
+            "\n    {{\"label\": \"{}\", \"group\": \"{}\", \"port\": {}, \"clients\": {}, \"packets_in\": {}, \"bytes_in\": {}, \"bytes_out\": {}, \"dropped_slow\": {}, \"fcc_state\": \"{}\", \"uptime_secs\": {}}}",
+            json_escape(&c.label),
+            c.group,
+            c.port,
+            c.clients,
+            c.packets_in,
+            c.bytes_in,
+            c.bytes_out,
+            c.dropped_slow,
+            json_escape(&c.fcc_state),
+            c.uptime_secs
+        ));
+    }
+    if !channels.is_empty() {
+        body.push_str("\n  ");
+    }
+    body.push_str("]\n}\n");
+    body
+}
+
+fn status_html(server: &Server) -> String {
+    let channels = server.manager.status();
+    let mut rows = String::new();
+    for c in &channels {
+        rows.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{:.1} MB</td><td>{:.1} MB</td><td>{}</td><td>{}</td><td>{}s</td></tr>",
+            html_escape(&c.label),
+            c.clients,
+            c.packets_in,
+            c.bytes_in as f64 / 1e6,
+            c.bytes_out as f64 / 1e6,
+            c.dropped_slow,
+            html_escape(&c.fcc_state),
+            c.uptime_secs
+        ));
+    }
+    if rows.is_empty() {
+        rows = "<tr><td colspan=\"8\">no active channels</td></tr>".to_string();
+    }
+    format!(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+<title>rtp2httpd-rs status</title><style>body{{font-family:system-ui;margin:1em;background:#111;color:#eee}}\
+table{{border-collapse:collapse;width:100%}}td,th{{border:1px solid #444;padding:4px 8px;text-align:left}}\
+a{{color:#6cf}}</style></head><body><h2>{}</h2>\
+<p>clients: {} | <a href=\"/playlist.m3u\">playlist.m3u</a> | <a href=\"/player\">player</a> | \
+<a href=\"?format=json\">JSON</a></p>\
+<table><tr><th>channel</th><th>clients</th><th>packets</th><th>in</th><th>out</th><th>dropped</th><th>state</th><th>uptime</th></tr>{rows}</table>\
+<script>setTimeout(()=>location.reload(),5000)</script></body></html>",
+        crate::config::VERSION,
+        server.manager.total_clients.load(Ordering::Relaxed)
+    )
+}
+
+fn player_html(server: &Server, req: &Request) -> String {
+    let base = base_url(req, &server.cfg);
+    let pl = server.playlist.snapshot();
+    let mut items = String::new();
+    for svc in &pl.services {
+        let url = format!("{base}/{}", crate::playlist::url_encode(&svc.name));
+        let logo = svc
+            .logo
+            .as_ref()
+            .map(|l| format!("<img src=\"{}\" loading=\"lazy\" onerror=\"this.remove()\">", html_escape(l)))
+            .unwrap_or_default();
+        items.push_str(&format!(
+            "<div class=\"ch\" data-url=\"{}\" data-name=\"{}\">{logo}<span>{}</span><small>{}</small></div>",
+            html_escape(&url),
+            html_escape(&svc.display_name),
+            html_escape(&svc.display_name),
+            html_escape(&svc.group)
+        ));
+    }
+    if items.is_empty() {
+        items = "<p>no playlist configured; use /rtp/&lt;ip&gt;:&lt;port&gt; directly</p>".to_string();
+    }
+    format!(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+<title>rtp2httpd-rs player</title><style>body{{font-family:system-ui;margin:0;background:#111;color:#eee}}\
+video{{width:100%;max-height:56vh;background:#000}}\
+#list{{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px;padding:8px}}\
+.ch{{background:#222;border-radius:8px;padding:8px;cursor:pointer;display:flex;flex-direction:column;gap:4px}}\
+.ch:hover{{background:#333}}.ch img{{height:36px;object-fit:contain}}.ch small{{color:#999}}\
+#bar{{padding:8px;display:flex;gap:8px;align-items:center}}input{{flex:1;padding:6px}}</style></head><body>\
+<video id=\"v\" controls autoplay playsinline></video>\
+<div id=\"bar\"><strong id=\"now\">select channel</strong><input id=\"q\" placeholder=\"search\">\
+<a href=\"/playlist.m3u\" style=\"color:#6cf\">playlist</a><a href=\"/status\" style=\"color:#6cf\">status</a></div>\
+<div id=\"list\">{items}</div>\
+<script>const v=document.getElementById('v');\
+document.querySelectorAll('.ch').forEach(el=>el.onclick=()=>{{\
+document.getElementById('now').textContent=el.dataset.name;\
+v.src=el.dataset.url;v.play().catch(()=>{{}});window.scrollTo(0,0);}});\
+document.getElementById('q').oninput=e=>{{const q=e.target.value.toLowerCase();\
+document.querySelectorAll('.ch').forEach(el=>el.style.display=el.dataset.name.toLowerCase().includes(q)?'':'none');}};\
+</script></body></html>"
+    )
 }

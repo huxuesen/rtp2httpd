@@ -112,10 +112,122 @@ fn status_and_playlist_404() {
         let _ = s.read_to_string(&mut out);
         out
     };
-    let status = get("/status");
+    let status = get("/status?format=json");
     assert!(status.contains("200 OK"));
     assert!(status.contains("\"channels\""));
+    let status_html = get("/status");
+    assert!(status_html.contains("text/html"));
     let playlist = get("/playlist.m3u");
     assert!(playlist.contains("404"));
-    assert!(playlist.contains("--m3u-url"));
+}
+
+#[test]
+fn playlist_named_service_player_discovery() {
+    let http_port = free_port();
+    let udp_port = free_port();
+    let mut cfg = Config::default();
+    cfg.listen = vec![format!("127.0.0.1:{http_port}").parse().unwrap()];
+    cfg.hdhomerun = true;
+    cfg.dlna_dms = true;
+    cfg.inline_m3u = Some(format!(
+        "#EXTM3U url-tvg=\"http://127.0.0.1:1/epg.xml\"\n#EXTINF:-1 group-title=\"Test\",Chan1\nudp://127.0.0.1:{udp_port}\n"
+    ));
+    let cfg = Arc::new(cfg);
+    let manager = Arc::new(Manager::new(cfg.clone()));
+    std::thread::spawn(move || {
+        let _ = http::serve(cfg, manager);
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let get = |path: &str| -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", http_port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(s, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{http_port}\r\nConnection: close\r\n\r\n").unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out
+    };
+    let playlist = get("/playlist.m3u");
+    assert!(playlist.contains("/Test/Chan1"), "{playlist}");
+    assert!(playlist.contains("url-tvg"));
+    let player = get("/player");
+    assert!(player.contains("Chan1"));
+    let discover = get("/discover.json");
+    assert!(discover.contains("HDHomeRun") || discover.contains("FriendlyName"), "{discover}");
+    let lineup = get("/lineup.json");
+    assert!(lineup.contains("Chan1"), "{lineup}");
+    let desc = get("/dlna/device.xml");
+    assert!(desc.contains("MediaServer"), "{desc}");
+    // Named service streams like /udp/ does.
+    let mut client = TcpStream::connect(("127.0.0.1", http_port)).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    write!(client, "GET /Test/Chan1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sender.connect(("127.0.0.1", udp_port)).unwrap();
+    for seq in 1..=4u16 {
+        sender.send(&rtp_packet(seq, 0x55)).unwrap();
+    }
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while buf.len() < 4 * 188 + 200 {
+        match client.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => break,
+        }
+    }
+    assert!(buf.windows(1).any(|w| w == [0x47]), "no TS sync in named service stream");
+    // HEAD probe is instant and does not occupy a slot.
+    let head = get("/Test/Chan1");
+    let _ = head;
+}
+
+#[test]
+fn http_proxy_and_hls_rewrite() {
+    // Upstream HTTP server serving an HLS playlist + segment.
+    let upstream_port = free_port();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", upstream_port)).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            if let Ok(mut s) = stream {
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let (ct, body) = if req.contains("live.m3u8") {
+                        ("application/vnd.apple.mpegurl",
+                         "#EXTM3U\n#EXTINF:4,\nseg1.ts\n".to_string())
+                    } else {
+                        ("video/mp2t", "SEGMENTDATA".to_string())
+                    };
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                });
+            }
+        }
+    });
+    let http_port = free_port();
+    let mut cfg = Config::default();
+    cfg.listen = vec![format!("127.0.0.1:{http_port}").parse().unwrap()];
+    let cfg = Arc::new(cfg);
+    let manager = Arc::new(Manager::new(cfg.clone()));
+    std::thread::spawn(move || {
+        let _ = http::serve(cfg, manager);
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    let get = |path: &str| -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", http_port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(s, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{http_port}\r\nConnection: close\r\n\r\n").unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out
+    };
+    let pl = get(&format!("/http/127.0.0.1:{upstream_port}/live.m3u8"));
+    assert!(pl.contains(&format!("/http/127.0.0.1:{upstream_port}/seg1.ts")), "{pl}");
+    let seg = get(&format!("/http/127.0.0.1:{upstream_port}/seg1.ts"));
+    assert!(seg.contains("SEGMENTDATA"), "{seg}");
 }

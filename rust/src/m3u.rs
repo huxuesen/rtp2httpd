@@ -159,6 +159,97 @@ fn decode_chunked(data: &[u8]) -> Vec<u8> {
     out
 }
 
+
+/// Fetch a URL as text. http:// is native; https:// shells out to
+/// curl/wget when available (no TLS stack in the binary itself).
+pub fn fetch_text(url: &str) -> Result<String, String> {
+    if url.starts_with("https://") {
+        let bytes = fetch_https_external(url)?;
+        return Ok(String::from_utf8_lossy(&bytes).to_string());
+    }
+    fetch_http(url)
+}
+
+pub fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
+    if url.starts_with("https://") {
+        return fetch_https_external(url);
+    }
+    let (_status, _headers, body) = fetch_once_bytes(url)?;
+    Ok(body)
+}
+
+fn fetch_https_external(url: &str) -> Result<Vec<u8>, String> {
+    for (prog, args) in [
+        ("curl", vec!["-fsSL", "--max-time", "30", url]),
+        ("wget", vec!["-qO-", "-T", "30", url]),
+    ] {
+        match std::process::Command::new(prog).args(&args).output() {
+            Ok(out) if out.status.success() && !out.stdout.is_empty() => {
+                return Ok(out.stdout);
+            }
+            Ok(out) => {
+                let _ = out;
+                continue;
+            }
+            Err(_) => continue,
+        }
+    }
+    Err(format!(
+        "https fetch needs curl or wget on the system (none worked for {url})"
+    ))
+}
+
+fn fetch_once_bytes(url: &str) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+    use std::io::{Read, Write};
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| "only http:// URLs are supported natively".to_string())?;
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let mut stream = std::net::TcpStream::connect(authority)
+        .map_err(|e| format!("connect {authority}: {e}"))?;
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(15)))
+        .ok();
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: rtp2httpd-rs\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write request: {e}"))?;
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read response: {e}"))?;
+    let split = find_subslice(&raw, b"\r\n\r\n").ok_or("malformed HTTP response")?;
+    let head = String::from_utf8_lossy(&raw[..split]).to_string();
+    let mut lines = head.lines();
+    let status: u16 = lines
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .ok_or("malformed HTTP status line")?;
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .collect();
+    let body_bytes = &raw[split + 4..];
+    let chunked = headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
+    });
+    let body = if chunked {
+        decode_chunked(body_bytes)
+    } else {
+        body_bytes.to_vec()
+    };
+    if status != 200 {
+        return Err(format!("upstream HTTP {status} for {url}"));
+    }
+    Ok((status, headers, body))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

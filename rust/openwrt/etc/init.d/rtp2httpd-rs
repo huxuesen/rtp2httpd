@@ -1,5 +1,5 @@
 #!/bin/sh /etc/rc.common
-# rtp2httpd-rs (Rust MVP) procd init script.
+# rtp2httpd-rs (full Rust) procd init script.
 # Coexists with the C version (rtp2httpd): different binary, config and
 # default port (5141) so both can run side by side for comparison.
 
@@ -37,6 +37,22 @@ start_instance() {
 	append_arg "$cfg" udp_rcvbuf_size "--udp-rcvbuf-size"
 	append_arg "$cfg" status_page_path "--status-page-path"
 	append_arg "$cfg" m3u_url "--m3u-url"
+	append_arg "$cfg" external_m3u "--external-m3u"
+	append_arg "$cfg" external_m3u_update_interval "--external-m3u-update-interval"
+	append_arg "$cfg" player_page_path "--player-page-path"
+	append_arg "$cfg" rtsp_user_agent "--rtsp-user-agent"
+	append_arg "$cfg" rtsp_stun_server "--rtsp-stun-server"
+	append_arg "$cfg" hostname "--hostname"
+	append_arg "$cfg" r2h_token "--r2h-token"
+	append_arg "$cfg" lan_interface "--lan-interface"
+	append_arg "$cfg" lan_device_name "--lan-device-name"
+
+	config_get_bool aux "$cfg" 'hdhomerun' '0'
+	[ "$aux" = 1 ] && procd_append_param command --hdhomerun
+	config_get_bool aux "$cfg" 'dlna_dms' '0'
+	[ "$aux" = 1 ] && procd_append_param command --dlna-dms
+	config_get_bool aux "$cfg" 'video_snapshot' '0'
+	[ "$aux" = 1 ] && procd_append_param command --video-snapshot
 
 	config_get_bool aux "$cfg" 'respawn' '1'
 	[ "$aux" = 1 ] && procd_set_param respawn
