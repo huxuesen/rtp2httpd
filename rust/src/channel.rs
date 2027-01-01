@@ -404,6 +404,10 @@ struct Upstream {
     fcc: Option<FccSession>,
     last_rejoin: Instant,
     fec_groups: Vec<fec::FecGroup>,
+    /// Only retain raw packets for FEC recovery once FEC is actually in
+    /// play (fec= port configured or FEC packets seen); otherwise this
+    /// is per-packet allocation + hashmap churn on the hot path.
+    fec_active: bool,
     recent_raw: std::collections::HashMap<u16, Vec<u8>>,
     fec_sock: Option<UdpSocket>,
 }
@@ -838,6 +842,9 @@ impl Upstream {
     }
 
     fn remember_raw(&mut self, buf: &[u8]) {
+        if !self.fec_active {
+            return;
+        }
         if let Some(hdr) = rtp::parse_rtp(buf) {
             if self.recent_raw.len() > 1024 {
                 // Drop the oldest half by sequence distance.
@@ -850,6 +857,7 @@ impl Upstream {
     }
 
     fn on_fec_packet(&mut self, buf: &[u8]) {
+        self.fec_active = true;
         let Some(pkt) = fec::parse_packet(buf) else {
             return;
         };
@@ -1300,6 +1308,7 @@ fn run_channel_inner(
         fcc: None,
         last_rejoin: Instant::now(),
         fec_groups: Vec::new(),
+        fec_active: fec_port.is_some(),
         recent_raw: std::collections::HashMap::new(),
         fec_sock: None,
     };
@@ -1396,7 +1405,7 @@ fn run_channel_inner(
                         if fec::is_valid_packet(&buf[..n]) {
                             up.on_fec_packet(&buf[..n].to_vec());
                         } else if let Some((seq, payload)) = strip_media(&buf[..n]) {
-                            up.remember_raw(&buf[..n].to_vec());
+                            up.remember_raw(&buf[..n]);
                             up.stats_add(n);
                             up.on_mcast_media(seq, payload);
                         }

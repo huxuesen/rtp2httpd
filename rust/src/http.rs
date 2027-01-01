@@ -671,8 +671,11 @@ fn serve_ts(stream: &mut TcpStream, server: &Server, sub: &Subscription, peer: &
             Ok(payload) => {
                 batch.clear();
                 batch.extend_from_slice(&payload);
-                while batch.len() < 256 * 1024 {
-                    match sub.rx.try_recv() {
+                // Briefly accumulate (<=3ms) so a ~840pps channel turns
+                // into ~30 large writes/s instead of one write per RTP
+                // packet; negligible latency, much less CPU on the box.
+                while batch.len() < 128 * 1024 {
+                    match sub.rx.recv_timeout(Duration::from_millis(3)) {
                         Ok(p) => batch.extend_from_slice(&p),
                         Err(_) => break,
                     }
