@@ -164,19 +164,37 @@ pub enum ChannelSource {
         key: ChannelKey,
         fcc: Option<(SocketAddrV4, FccKind)>,
         fec_port: Option<u16>,
+        /// Per-request r2h-ifname / r2h-ifname-fcc overrides.
+        ifname: Option<String>,
+        ifname_fcc: Option<String>,
     },
     Rtsp {
         url: String,
         /// Raw HTTP query (catchup/playseek params), part of identity.
         query: String,
+        ifname: Option<String>,
     },
 }
 
 impl ChannelSource {
     pub fn id(&self) -> String {
         match self {
-            ChannelSource::Rtp { key, .. } => format!("rtp:{}:{}", key.group, key.port),
-            ChannelSource::Rtsp { url, query } => format!("rtsp:{url}?{query}"),
+            ChannelSource::Rtp {
+                key,
+                ifname,
+                ifname_fcc,
+                ..
+            } => format!(
+                "rtp:{}:{}:{}:{}",
+                key.group,
+                key.port,
+                ifname.as_deref().unwrap_or(""),
+                ifname_fcc.as_deref().unwrap_or("")
+            ),
+            ChannelSource::Rtsp { url, query, ifname } => format!(
+                "rtsp:{url}?{query}:{}",
+                ifname.as_deref().unwrap_or("")
+            ),
         }
     }
     pub fn label(&self) -> String {
@@ -366,6 +384,8 @@ impl Manager {
             key,
             fcc: fcc_server.map(|s| (s, FccKind::Telecom)),
             fec_port: None,
+            ifname: None,
+            ifname_fcc: None,
         })
     }
 
@@ -491,6 +511,10 @@ impl Manager {
 // ---------------------------------------------------------------------------
 // Socket helpers
 // ---------------------------------------------------------------------------
+
+pub fn bind_socket_to_device(sock: &Socket, iface: &str) {
+    bind_to_device(sock, iface)
+}
 
 fn bind_to_device(sock: &Socket, iface: &str) {
     // SO_BINDTODEVICE needs CAP_NET_RAW/root; failure is non-fatal because
@@ -655,6 +679,9 @@ impl FccSession {
 struct Upstream {
     channel: Arc<Channel>,
     cfg: Arc<Config>,
+    /// Effective interfaces after r2h-ifname overrides.
+    mcast_iface: Option<String>,
+    fcc_iface: Option<String>,
     mcast_sock: UdpSocket,
     joined: bool,
     reorder: ReorderBuffer,
@@ -702,8 +729,8 @@ impl Upstream {
             return Ok(());
         }
         let iface_ip = self
-            .cfg
-            .multicast_interface()
+            .mcast_iface
+            .as_deref()
             .and_then(resolve_interface_ipv4)
             .unwrap_or(Ipv4Addr::UNSPECIFIED);
         let sock = Socket::from(self.mcast_sock.try_clone().map_err(|e| e.to_string())?);
@@ -712,7 +739,7 @@ impl Upstream {
                 format!(
                     "join {} on {:?} ({}): {e}",
                     self.channel.key.group,
-                    self.cfg.multicast_interface(),
+                    self.mcast_iface,
                     iface_ip
                 )
             })?;
@@ -721,7 +748,7 @@ impl Upstream {
             "joined multicast {}:{} via {} ({})",
             self.channel.key.group,
             self.channel.key.port,
-            self.cfg.multicast_interface().unwrap_or("any"),
+            self.mcast_iface.as_deref().unwrap_or("any"),
             iface_ip
         ));
         Ok(())
@@ -747,8 +774,8 @@ impl Upstream {
             return;
         }
         let iface_ip = self
-            .cfg
-            .multicast_interface()
+            .mcast_iface
+            .as_deref()
             .and_then(resolve_interface_ipv4)
             .unwrap_or(Ipv4Addr::UNSPECIFIED);
         if let Ok(clone) = self.mcast_sock.try_clone() {
@@ -1277,8 +1304,8 @@ impl Upstream {
             if self.last_rejoin.elapsed() >= Duration::from_secs(self.cfg.mcast_rejoin_interval) {
                 self.last_rejoin = Instant::now();
                 let iface_ip = self
-                    .cfg
-                    .multicast_interface()
+                    .mcast_iface
+                    .as_deref()
                     .and_then(resolve_interface_ipv4)
                     .unwrap_or(Ipv4Addr::UNSPECIFIED);
                 if let Ok(clone) = self.mcast_sock.try_clone() {
@@ -1376,8 +1403,8 @@ fn create_fcc_session(
     cfg: &Config,
     key: ChannelKey,
     server: SocketAddrV4,
+    iface: Option<&str>,
 ) -> Result<FccSession, String> {
-    let iface = cfg.fcc_interface();
     let bind_ip = iface
         .and_then(resolve_interface_ipv4)
         .unwrap_or(Ipv4Addr::UNSPECIFIED);
@@ -1457,8 +1484,8 @@ fn create_huawei_fcc_session(
     cfg: &Config,
     key: ChannelKey,
     server: SocketAddrV4,
+    iface: Option<&str>,
 ) -> Result<FccSession, String> {
-    let iface = cfg.fcc_interface();
     let bind_ip = iface
         .and_then(resolve_interface_ipv4)
         .unwrap_or(Ipv4Addr::UNSPECIFIED);
@@ -1547,7 +1574,9 @@ fn create_huawei_fcc_session(
 
 fn run_channel(channel: Arc<Channel>, cfg: Arc<Config>, source: ChannelSource) {
     let result = match &source {
-        ChannelSource::Rtsp { url, query } => run_rtsp_channel(&channel, &cfg, url, query),
+        ChannelSource::Rtsp { url, query, ifname } => {
+            run_rtsp_channel(&channel, &cfg, url, query, ifname.as_deref())
+        }
         ChannelSource::Rtp { .. } => Err("RTP channels run in epoll workers".to_string()),
     };
     if let Err(e) = result {
@@ -1566,13 +1595,14 @@ fn run_rtsp_channel(
     cfg: &Arc<Config>,
     url: &str,
     query: &str,
+    ifname: Option<&str>,
 ) -> Result<(), String> {
     let rtsp_cfg = crate::rtsp::RtspConfig {
         user_agent: cfg
             .rtsp_user_agent
             .clone()
             .unwrap_or_else(|| "Lavf/60.16.100".to_string()),
-        interface: cfg.rtsp_interface().map(|s| s.to_string()),
+        interface: cfg.rtsp_interface_for(ifname),
         connect_timeout: Duration::from_secs(5),
     };
     let mut stream = crate::rtsp::RtspStream::open(url, query, &rtsp_cfg)?;
@@ -1733,10 +1763,14 @@ fn new_upstream(
     cfg: &Arc<Config>,
     fcc_server: Option<(SocketAddrV4, FccKind)>,
     fec_port: Option<u16>,
+    ifname: Option<&str>,
+    ifname_fcc: Option<&str>,
 ) -> Result<Upstream, String> {
+    let mcast_iface = cfg.multicast_interface_for(ifname);
+    let fcc_iface = cfg.fcc_interface_for(ifname, ifname_fcc);
     // Multicast socket: bound to the group port, joined later if FCC.
     let mcast = make_udp_socket(cfg.udp_rcvbuf_size).map_err(|e| e.to_string())?;
-    if let Some(name) = cfg.multicast_interface() {
+    if let Some(name) = mcast_iface.as_deref() {
         bind_to_device(&mcast, name);
     }
     // Bind to the group address, NOT UNSPECIFIED: with SO_REUSEADDR on
@@ -1757,6 +1791,8 @@ fn new_upstream(
     let mut up = Upstream {
         channel: channel.clone(),
         cfg: cfg.clone(),
+        mcast_iface,
+        fcc_iface,
         mcast_sock,
         joined: false,
         reorder: ReorderBuffer::new(
@@ -1782,15 +1818,16 @@ fn new_upstream(
     if let Some(fp) = fec_port {
         match make_udp_socket(cfg.udp_rcvbuf_size) {
             Ok(sock) => {
-                if let Some(name) = cfg.multicast_interface() {
+                if let Some(name) = up.mcast_iface.as_deref() {
                     bind_to_device(&sock, name);
                 }
                 if sock
                     .bind(&SocketAddr::from((channel.key.group, fp)).into())
                     .is_ok()
                 {
-                    let iface_ip = cfg
-                        .multicast_interface()
+                    let iface_ip = up
+                        .mcast_iface
+                        .as_deref()
                         .and_then(resolve_interface_ipv4)
                         .unwrap_or(Ipv4Addr::UNSPECIFIED);
                     let _ = sock.join_multicast_v4(&channel.key.group, &iface_ip);
@@ -1809,7 +1846,7 @@ fn new_upstream(
 
     match fcc_server {
         Some((server, FccKind::Huawei)) => {
-            match create_huawei_fcc_session(cfg, channel.key, server) {
+            match create_huawei_fcc_session(cfg, channel.key, server, up.fcc_iface.as_deref()) {
                 Ok(session) => {
                     up.fcc = Some(session);
                     up.set_fcc_state_label("huawei-requested");
@@ -1822,7 +1859,7 @@ fn new_upstream(
                 }
             }
         }
-        Some((server, FccKind::Telecom)) => match create_fcc_session(cfg, channel.key, server) {
+        Some((server, FccKind::Telecom)) => match create_fcc_session(cfg, channel.key, server, up.fcc_iface.as_deref()) {
             Ok(session) => {
                 up.fcc = Some(session);
                 up.set_fcc_state_label("requested");
@@ -2082,11 +2119,24 @@ impl Worker {
         if self.channels.contains_key(&source_id) {
             return Ok(source_id);
         }
-        let (fcc, fec_port) = match source {
-            ChannelSource::Rtp { fcc, fec_port, .. } => (*fcc, *fec_port),
+        let (fcc, fec_port, ifname, ifname_fcc) = match source {
+            ChannelSource::Rtp {
+                fcc,
+                fec_port,
+                ifname,
+                ifname_fcc,
+                ..
+            } => (*fcc, *fec_port, ifname.clone(), ifname_fcc.clone()),
             ChannelSource::Rtsp { .. } => return Err("RTSP not in worker".to_string()),
         };
-        let up = new_upstream(&channel, &self.cfg, fcc, fec_port)?;
+        let up = new_upstream(
+            &channel,
+            &self.cfg,
+            fcc,
+            fec_port,
+            ifname.as_deref(),
+            ifname_fcc.as_deref(),
+        )?;
         self.channels.insert(
             source_id.clone(),
             WChan {

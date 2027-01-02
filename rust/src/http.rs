@@ -446,7 +446,11 @@ fn handle_client(mut stream: TcpStream, server: Arc<Server>) {
             let url = format!("rtsp://{rest}");
             stream_source(
                 &mut stream, &server, &req,
-                ChannelSource::Rtsp { url, query: req.query.clone() },
+                ChannelSource::Rtsp {
+                    ifname: extract_ifname(&req.query, "r2h-ifname"),
+                    url,
+                    query: req.query.clone(),
+                },
                 &peer, head_only,
             );
             return;
@@ -486,7 +490,16 @@ fn handle_client(mut stream: TcpStream, server: Arc<Server>) {
                         Upstream::Rtsp { url } => {
                             stream_source(
                                 &mut stream, &server, &req,
-                                ChannelSource::Rtsp { url: url.clone(), query: req.query.clone() },
+                                ChannelSource::Rtsp {
+                                    ifname: extract_ifname(&req.query, "r2h-ifname")
+                                        .or_else(|| {
+                                            url.split_once('?').and_then(|(_, q)| {
+                                                extract_ifname(q, "r2h-ifname")
+                                            })
+                                        }),
+                                    url: url.clone(),
+                                    query: req.query.clone(),
+                                },
                                 &peer, head_only,
                             );
                         }
@@ -530,7 +543,14 @@ fn handle_client(mut stream: TcpStream, server: Arc<Server>) {
             Upstream::Rtsp { url } => {
                 stream_source(
                     &mut stream, &server, &req,
-                    ChannelSource::Rtsp { url: url.clone(), query: req.query.clone() },
+                    ChannelSource::Rtsp {
+                        ifname: extract_ifname(&req.query, "r2h-ifname").or_else(|| {
+                            url.split_once('?')
+                                .and_then(|(_, q)| extract_ifname(q, "r2h-ifname"))
+                        }),
+                        url: url.clone(),
+                        query: req.query.clone(),
+                    },
                     &peer, head_only,
                 );
             }
@@ -547,6 +567,22 @@ fn handle_client(mut stream: TcpStream, server: Arc<Server>) {
     }
 
     respond_text(&mut stream, cfg, 404, "Not Found", "text/plain", "not found\n", head_only);
+}
+
+/// r2h-ifname / r2h-ifname-fcc per-request interface override
+/// (C extract_common_params). Validated like IFNAMSIZ.
+pub fn extract_ifname(query: &str, name: &str) -> Option<String> {
+    let v = query_param(query, name)?;
+    let v = url_decode(v);
+    if v.is_empty()
+        || v.len() >= 16
+        || !v
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@'))
+    {
+        return None;
+    }
+    Some(v)
 }
 
 fn merge_query(base: &str, extra: &str) -> String {
@@ -619,6 +655,8 @@ fn stream_rtp(
         key: ChannelKey { group, port },
         fcc,
         fec_port,
+        ifname: extract_ifname(&req.query, "r2h-ifname"),
+        ifname_fcc: extract_ifname(&req.query, "r2h-ifname-fcc"),
     };
     stream_source(stream, server, req, source, peer, head_only);
 }
@@ -891,6 +929,56 @@ fn serve_snapshot(stream: &mut TcpStream, server: &Server, sub: &Subscription) {
 /// HTTP reverse proxy for /http/<host>/<path> and http(s) playlist
 /// entries. Streams the body; rewrites HLS playlists so segment URLs
 /// also go through this proxy (C version http_proxy_rewrite).
+/// Connect to an HTTP upstream honoring r2h-ifname (query or
+/// configured URL) over upstream_interface_http/general config:
+/// bind the interface source IP and SO_BINDTODEVICE, mirroring C
+/// upstream_connect_next + bind_to_upstream_interface.
+fn connect_upstream(
+    cfg: &Config,
+    req: &Request,
+    url: &str,
+    authority: &str,
+) -> std::io::Result<TcpStream> {
+    let over = extract_ifname(&req.query, "r2h-ifname").or_else(|| {
+        url.split_once('?')
+            .and_then(|(_, q)| extract_ifname(q, "r2h-ifname"))
+    });
+    let iface = cfg.http_interface_for(over.as_deref());
+    let Some(iface) = iface else {
+        return TcpStream::connect(authority);
+    };
+    let addrs: Vec<std::net::SocketAddr> =
+        std::net::ToSocketAddrs::to_socket_addrs(&authority)?.collect();
+    let mut last_err = None;
+    for addr in addrs {
+        let domain = if addr.is_ipv6() {
+            socket2::Domain::IPV6
+        } else {
+            socket2::Domain::IPV4
+        };
+        let sock = match socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP)) {
+            Ok(s) => s,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        crate::channel::bind_socket_to_device(&sock, &iface);
+        if addr.is_ipv4() {
+            if let Some(ip) = crate::config::resolve_interface_ipv4(&iface) {
+                let _ = sock.bind(&std::net::SocketAddr::from((ip, 0)).into());
+            }
+        }
+        match sock.connect_timeout(&addr.into(), Duration::from_secs(10)) {
+            Ok(()) => return Ok(sock.into()),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "no upstream address")
+    }))
+}
+
 fn proxy_http(stream: &mut TcpStream, server: &Server, req: &Request, url: &str, head_only: bool) {
     let cfg = &server.cfg;
     if url.starts_with("https://") {
@@ -913,7 +1001,7 @@ fn proxy_http(stream: &mut TcpStream, server: &Server, req: &Request, url: &str,
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
-    let mut upstream = match TcpStream::connect(authority) {
+    let mut upstream = match connect_upstream(cfg, req, url, authority) {
         Ok(s) => s,
         Err(e) => {
             respond_text(
@@ -1459,5 +1547,27 @@ fn handle_status_api(
         }
         _ => respond_text(stream, cfg, 404, "Not Found", "application/json",
             "{\"error\":\"unknown api\"}", head_only),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_ifname;
+
+    #[test]
+    fn ifname_extraction() {
+        assert_eq!(
+            extract_ifname("fcc=1.2.3.4:15970&r2h-ifname=pppoe-wan", "r2h-ifname")
+                .unwrap(),
+            "pppoe-wan"
+        );
+        assert_eq!(
+            extract_ifname("r2h-ifname-fcc=pon0.80", "r2h-ifname-fcc").unwrap(),
+            "pon0.80"
+        );
+        assert!(extract_ifname("r2h-ifname=", "r2h-ifname").is_none());
+        assert!(extract_ifname("r2h-ifname=way-too-long-interface-name", "r2h-ifname").is_none());
+        assert!(extract_ifname("r2h-ifname=eth0;rm", "r2h-ifname").is_none());
+        assert!(extract_ifname("other=1", "r2h-ifname").is_none());
     }
 }

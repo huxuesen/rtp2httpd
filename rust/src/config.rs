@@ -135,6 +135,31 @@ impl Config {
             .as_deref()
             .or(self.upstream_interface.as_deref())
     }
+    /// Per-request r2h-ifname override priority, mirroring C
+    /// get_upstream_interface_for_*: override > specific config >
+    /// general upstream_interface. FCC: r2h-ifname-fcc first.
+    pub fn multicast_interface_for(&self, over: Option<&str>) -> Option<String> {
+        over.map(|s| s.to_string())
+            .or_else(|| self.multicast_interface().map(|s| s.to_string()))
+    }
+    pub fn fcc_interface_for(
+        &self,
+        over: Option<&str>,
+        over_fcc: Option<&str>,
+    ) -> Option<String> {
+        over_fcc
+            .map(|s| s.to_string())
+            .or_else(|| over.map(|s| s.to_string()))
+            .or_else(|| self.fcc_interface().map(|s| s.to_string()))
+    }
+    pub fn rtsp_interface_for(&self, over: Option<&str>) -> Option<String> {
+        over.map(|s| s.to_string())
+            .or_else(|| self.rtsp_interface().map(|s| s.to_string()))
+    }
+    pub fn http_interface_for(&self, over: Option<&str>) -> Option<String> {
+        over.map(|s| s.to_string())
+            .or_else(|| self.http_interface().map(|s| s.to_string()))
+    }
     pub fn friendly_name(&self) -> String {
         self.lan_device_name
             .clone()
@@ -691,5 +716,40 @@ mod tests {
             ParseResult::Exit(e) => assert!(e.contains("unknown option")),
             ParseResult::Run(_) => panic!("should have errored"),
         }
+    }
+    #[test]
+    fn ifname_override_priority() {
+        // C get_upstream_interface_for_*: r2h-ifname beats the
+        // specific config, which beats the general interface;
+        // r2h-ifname-fcc beats r2h-ifname for FCC only.
+        let mut cfg = Config::default();
+        cfg.upstream_interface = Some("general0".into());
+        cfg.upstream_interface_multicast = Some("pon0.80".into());
+        cfg.upstream_interface_fcc = Some("pon0.2802".into());
+        cfg.upstream_interface_rtsp = Some("pon0.2802".into());
+        cfg.upstream_interface_http = Some("pon0.2802".into());
+        assert_eq!(cfg.multicast_interface_for(None).unwrap(), "pon0.80");
+        assert_eq!(
+            cfg.multicast_interface_for(Some("pppoe-wan")).unwrap(),
+            "pppoe-wan"
+        );
+        assert_eq!(
+            cfg.rtsp_interface_for(Some("pppoe-wan")).unwrap(),
+            "pppoe-wan"
+        );
+        assert_eq!(
+            cfg.http_interface_for(Some("pppoe-wan")).unwrap(),
+            "pppoe-wan"
+        );
+        assert_eq!(
+            cfg.fcc_interface_for(Some("pppoe-wan"), None).unwrap(),
+            "pppoe-wan"
+        );
+        assert_eq!(
+            cfg.fcc_interface_for(Some("pppoe-wan"), Some("pon0.80"))
+                .unwrap(),
+            "pon0.80"
+        );
+        assert_eq!(cfg.fcc_interface_for(None, None).unwrap(), "pon0.2802");
     }
 }

@@ -1274,6 +1274,7 @@ fn bind_udp_pair(bind_ip: IpAddr) -> Option<(UdpSocket, UdpSocket, u16)> {
 fn connect_tcp(
     parsed: &ParsedUrl,
     interface_ip: Option<Ipv4Addr>,
+    interface_name: Option<&str>,
     timeout: Duration,
 ) -> Result<TcpStream, String> {
     let addrs: Vec<SocketAddr> = (parsed.host.as_str(), parsed.port)
@@ -1297,6 +1298,11 @@ fn connect_tcp(
                 continue;
             }
         };
+        if let Some(name) = interface_name {
+            // SO_BINDTODEVICE in addition to the source-IP bind:
+            // policy routing alone can still pick another egress.
+            crate::channel::bind_socket_to_device(&socket, name);
+        }
         if let (Some(ip), true) = (interface_ip, addr.is_ipv4()) {
             if let Err(e) = socket.bind(&SocketAddr::from((ip, 0)).into()) {
                 last_err = format!("cannot bind to interface address {ip}: {e}");
@@ -1846,7 +1852,7 @@ fn handshake(
         carry_creds.unwrap_or_default()
     };
     let timeout = cfg.timeout();
-    let tcp = connect_tcp(&parsed, interface_ip, timeout)?;
+    let tcp = connect_tcp(&parsed, interface_ip, cfg.interface.as_deref(), timeout)?;
     let local = tcp.local_addr().map_err(|e| e.to_string())?;
     let peer = tcp.peer_addr().map_err(|e| e.to_string())?;
     // ZTE behaviours encode IPv4; IPv6 control connections skip them (C).
