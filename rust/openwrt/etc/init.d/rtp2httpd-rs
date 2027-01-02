@@ -34,6 +34,7 @@ start_instance() {
 	append_arg "$cfg" fcc_listen_port_range "--fcc-listen-port-range"
 	append_arg "$cfg" mcast_rejoin_interval "--mcast-rejoin-interval"
 	append_arg "$cfg" maxclients "--maxclients"
+	append_arg "$cfg" workers "--workers"
 	append_arg "$cfg" udp_rcvbuf_size "--udp-rcvbuf-size"
 	append_arg "$cfg" status_page_path "--status-page-path"
 	append_arg "$cfg" m3u_url "--m3u-url"

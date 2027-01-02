@@ -619,6 +619,25 @@ fn stream_source(
         return;
     }
     let label = source.label();
+    let snapshot = cfg.video_snapshot
+        && (query_param(&req.query, "snapshot") == Some("1")
+            || req.header("x-request-snapshot").is_some());
+    // RTP streams go to an epoll worker (no per-client thread);
+    // RTSP and snapshot keep the subscription path.
+    if matches!(source, ChannelSource::Rtp { .. }) && !snapshot {
+        log(&format!("client {peer} -> {label}"));
+        let cloned = match stream.try_clone() {
+            Ok(c) => c,
+            Err(e) => {
+                respond_text(stream, cfg, 503, "Service Unavailable", "text/plain", &format!("{e}\n"), false);
+                return;
+            }
+        };
+        if let Err(e) = server.manager.add_client(source, cloned, peer.to_string()) {
+            respond_text(stream, cfg, 503, "Service Unavailable", "text/plain", &format!("{e}\n"), false);
+        }
+        return;
+    }
     let sub = match server.manager.subscribe_source(source) {
         Ok(s) => s,
         Err(e) => {
@@ -627,9 +646,6 @@ fn stream_source(
         }
     };
     log(&format!("client {peer} -> {label}"));
-    let snapshot = cfg.video_snapshot
-        && (query_param(&req.query, "snapshot") == Some("1")
-            || req.header("x-request-snapshot").is_some());
     if snapshot {
         serve_snapshot(stream, server, &sub);
         server.manager.unsubscribe(&sub);
@@ -670,6 +686,9 @@ fn writev_all(
                 continue;
             }
             return Err(e);
+        }
+        if rc == 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
         }
         let mut n = rc as usize;
         while n > 0 && idx < iovs.len() {

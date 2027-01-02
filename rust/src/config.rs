@@ -16,6 +16,8 @@ pub struct Config {
     /// Seconds; 0 disables periodic rejoin.
     pub mcast_rejoin_interval: u64,
     pub maxclients: usize,
+    /// Epoll worker threads (C version: worker processes, default 1, max 32).
+    pub workers: usize,
     pub udp_rcvbuf_size: usize,
     pub status_page_path: String,
     /// Accepted for compatibility; the web player is not implemented.
@@ -68,6 +70,7 @@ impl Default for Config {
             fcc_listen_port_range: None,
             mcast_rejoin_interval: 0,
             maxclients: 32,
+            workers: 1,
             udp_rcvbuf_size: 512 * 1024,
             status_page_path: "/status".to_string(),
             player_page_path: None,
@@ -149,7 +152,7 @@ pub fn apply_option(cfg: &mut Config, key: &str, value: &str) -> Result<(), Stri
     match key {
         "verbosity" | "verbose" => cfg.verbosity = int(v)? as i32,
         "maxclients" => cfg.maxclients = int(v)?.max(1) as usize,
-        "workers" => { let _ = int(v)?; }
+        "workers" => cfg.workers = (int(v)?).clamp(1, 32) as usize,
         "buffer-pool-max-size" => cfg.buffer_pool_max_size = int(v)?.max(1) as usize,
         "udp-rcvbuf-size" => cfg.udp_rcvbuf_size = int(v)?.max(0) as usize,
         "mcast-rejoin-interval" => cfg.mcast_rejoin_interval = int(v)?.max(0) as u64,
@@ -304,7 +307,7 @@ pub fn usage() -> &'static str {
      \x20     --fcc-listen-port-range <start>[-<end>]\n\
      \x20     --mcast-rejoin-interval <seconds>\n\
      \x20     --maxclients <n>\n\
-     \x20     --workers <n>              (accepted, ignored: thread-per-channel model)\n\
+     \x20     --workers <n>              Epoll worker threads (default 1, max 32)\n\
      \x20     --udp-rcvbuf-size <bytes>\n\
      \x20     --status-page-path <path>\n\
      \x20     --player-page-path <path>  \n\
@@ -500,7 +503,11 @@ pub fn parse_args(args: &[String]) -> ParseResult {
                 }
             }
             "--workers" => {
-                let _ = opt_value!(); // accepted, ignored
+                let v = opt_value!();
+                match v.parse::<usize>() {
+                    Ok(n) => cfg.workers = n.clamp(1, 32),
+                    Err(_) => return ParseResult::Exit(format!("invalid --workers: {v}")),
+                }
             }
             "--udp-rcvbuf-size" => {
                 let v = opt_value!();

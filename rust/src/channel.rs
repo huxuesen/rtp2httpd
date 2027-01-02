@@ -104,7 +104,7 @@ impl Channel {
         self.subs_count.load(Ordering::Relaxed)
     }
 
-    fn broadcast_batch(&self, batch: &Arc<Vec<u8>>) {
+    fn broadcast_batch(&self, batch: &Arc<Vec<u8>>) -> u64 {
         let mut subs = self.subs.lock().unwrap();
         let mut sent = 0u64;
         let mut dead: Vec<u64> = Vec::new();
@@ -129,6 +129,7 @@ impl Channel {
             self.subs_count
                 .fetch_sub(before - subs.len(), Ordering::Relaxed);
         }
+        sent
     }
 }
 
@@ -137,6 +138,8 @@ pub struct Subscription {
     pub rx: Receiver<Arc<Vec<u8>>>,
     pub dropped: Arc<AtomicU64>,
     pub id: u64,
+    source_id: String,
+    is_rtp: bool,
 }
 
 pub struct ChannelInfo {
@@ -156,7 +159,8 @@ pub struct Manager {
     cfg: Arc<Config>,
     channels: Mutex<HashMap<String, Weak<Channel>>>,
     next_sub_id: AtomicU64,
-    pub total_clients: AtomicUsize,
+    pub total_clients: Arc<AtomicUsize>,
+    workers: Mutex<Vec<WorkerHandle>>,
 }
 
 impl Manager {
@@ -165,8 +169,74 @@ impl Manager {
             cfg,
             channels: Mutex::new(HashMap::new()),
             next_sub_id: AtomicU64::new(1),
-            total_clients: AtomicUsize::new(0),
+            total_clients: Arc::new(AtomicUsize::new(0)),
+            workers: Mutex::new(Vec::new()),
         }
+    }
+
+    fn worker_for(&self, source_id: &str) -> WorkerHandle {
+        let mut workers = self.workers.lock().unwrap();
+        if workers.is_empty() {
+            let n = self.cfg.workers.clamp(1, 32);
+            for i in 0..n {
+                workers.push(spawn_worker(i, self.cfg.clone(), self.total_clients.clone()));
+            }
+            log(&format!("started {n} epoll worker(s)"));
+        }
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        source_id.hash(&mut h);
+        workers[(h.finish() as usize) % workers.len()].clone()
+    }
+
+    /// Get or create the shared Channel for a source, pre-counting
+    /// one client so a worker never reaps it before the add command
+    /// is processed. Returns (channel, created).
+    fn get_or_create_channel(
+        &self,
+        source: &ChannelSource,
+    ) -> Result<(Arc<Channel>, bool), String> {
+        if self.total_clients.load(Ordering::Relaxed) >= self.cfg.maxclients {
+            return Err("too many clients".to_string());
+        }
+        let source_id = source.id();
+        let mut map = self.channels.lock().unwrap();
+        map.retain(|_, w| {
+            w.upgrade()
+                .map(|c| c.alive.load(Ordering::Relaxed))
+                .unwrap_or(false)
+        });
+        if let Some(channel) = map.get(&source_id).and_then(|w| w.upgrade()) {
+            if channel.alive.load(Ordering::Relaxed) {
+                channel.subs_count.fetch_add(1, Ordering::Relaxed);
+                self.total_clients.fetch_add(1, Ordering::Relaxed);
+                return Ok((channel, false));
+            }
+        }
+        let key = match source {
+            ChannelSource::Rtp { key, .. } => *key,
+            ChannelSource::Rtsp { .. } => ChannelKey {
+                group: Ipv4Addr::UNSPECIFIED,
+                port: 0,
+            },
+        };
+        let has_fcc = matches!(source, ChannelSource::Rtp { fcc: Some(_), .. });
+        let channel = Arc::new(Channel {
+            key,
+            label: source.label(),
+            subs: Mutex::new(Vec::new()),
+            subs_count: AtomicUsize::new(1),
+            stats: ChannelStats {
+                fcc_state: Mutex::new(if has_fcc { "init" } else { "none" }.to_string()),
+                ..Default::default()
+            },
+            alive: AtomicBool::new(true),
+            started: Instant::now(),
+        });
+        map.insert(source_id, Arc::downgrade(&channel));
+        self.total_clients.fetch_add(1, Ordering::Relaxed);
+        Ok((channel, true))
     }
 
     /// Subscribe to an RTP channel (compat wrapper).
@@ -182,79 +252,63 @@ impl Manager {
         })
     }
 
-    /// Subscribe to a channel source, creating (and starting) it if
-    /// needed. Same-source reuse: later joiners share the upstream.
+    /// Subscribe via an mpsc queue (snapshot / RTSP paths). RTP
+    /// channels live in an epoll worker; RTSP keeps a dedicated
+    /// thread (blocking handshake + x-NAT punch).
     pub fn subscribe_source(&self, source: ChannelSource) -> Result<Subscription, String> {
-        if self.total_clients.load(Ordering::Relaxed) >= self.cfg.maxclients {
-            return Err("too many clients".to_string());
-        }
+        let is_rtp = matches!(source, ChannelSource::Rtp { .. });
+        let source_id = source.id();
+        let (channel, created) = self.get_or_create_channel(&source)?;
         let (tx, rx) = sync_channel::<Arc<Vec<u8>>>(64);
         let dropped = Arc::new(AtomicU64::new(0));
         let id = self.next_sub_id.fetch_add(1, Ordering::Relaxed);
-        let sub = Subscriber {
+        channel.subs.lock().unwrap().push(Subscriber {
             id,
             tx,
             dropped: dropped.clone(),
-        };
-        let source_id = source.id();
-        let mut map = self.channels.lock().unwrap();
-        map.retain(|_, w| w.upgrade().map(|c| c.alive.load(Ordering::Relaxed)).unwrap_or(false));
-        if let Some(channel) = map.get(&source_id).and_then(|w| w.upgrade()) {
-            if channel.alive.load(Ordering::Relaxed) {
-                channel.subs.lock().unwrap().push(sub);
-                channel.subs_count.fetch_add(1, Ordering::Relaxed);
-                self.total_clients.fetch_add(1, Ordering::Relaxed);
-                return Ok(Subscription {
-                    channel,
-                    rx,
-                    dropped,
-                    id,
-                });
-            }
-        }
-        let key = match &source {
-            ChannelSource::Rtp { key, .. } => *key,
-            ChannelSource::Rtsp { .. } => ChannelKey {
-                group: Ipv4Addr::UNSPECIFIED,
-                port: 0,
-            },
-        };
-        let has_fcc = matches!(&source, ChannelSource::Rtp { fcc: Some(_), .. });
-        let channel = Arc::new(Channel {
-            key,
-            label: source.label(),
-            subs: Mutex::new(vec![sub]),
-            subs_count: AtomicUsize::new(1),
-            stats: ChannelStats {
-                fcc_state: Mutex::new(
-                    if has_fcc { "init" } else { "none" }.to_string(),
-                ),
-                ..Default::default()
-            },
-            alive: AtomicBool::new(true),
-            started: Instant::now(),
         });
-        map.insert(source_id, Arc::downgrade(&channel));
-        drop(map);
-        self.total_clients.fetch_add(1, Ordering::Relaxed);
-
-        let cfg = self.cfg.clone();
-        let ch = channel.clone();
-        let thread_name = format!("chan-{}", channel.label);
-        std::thread::Builder::new()
-            .name(thread_name)
-            // musl's default thread stack (128 KiB) is too small for the
-            // channel loop under burst load; it overflowed in the field.
-            .stack_size(4 * 1024 * 1024)
-            .spawn(move || run_channel(ch, cfg, source))
-            .map_err(|e| format!("spawn channel thread: {e}"))?;
-
+        if is_rtp {
+            self.worker_for(&source_id).send(WorkerCmd::EnsureChannel {
+                channel: channel.clone(),
+                source,
+            });
+        } else if created {
+            let cfg = self.cfg.clone();
+            let ch = channel.clone();
+            std::thread::Builder::new()
+                .name(format!("chan-{}", channel.label))
+                .stack_size(4 * 1024 * 1024)
+                .spawn(move || run_channel(ch, cfg, source))
+                .map_err(|e| format!("spawn channel thread: {e}"))?;
+        }
         Ok(Subscription {
             channel,
             rx,
             dropped,
             id,
+            source_id,
+            is_rtp,
         })
+    }
+
+    /// Hand an HTTP client socket to the epoll worker owning this
+    /// RTP channel. The worker sends lazy headers on first media,
+    /// 503 after 5s without data, and owns disconnect cleanup.
+    pub fn add_client(
+        &self,
+        source: ChannelSource,
+        stream: std::net::TcpStream,
+        peer: String,
+    ) -> Result<(), String> {
+        let source_id = source.id();
+        let (channel, _created) = self.get_or_create_channel(&source)?;
+        self.worker_for(&source_id).send(WorkerCmd::AddClient {
+            channel,
+            source,
+            stream,
+            peer,
+        });
+        Ok(())
     }
 
     pub fn unsubscribe(&self, sub: &Subscription) {
@@ -265,9 +319,13 @@ impl Manager {
             sub.channel
                 .subs_count
                 .fetch_sub(before - subs.len(), Ordering::Relaxed);
+            self.total_clients.fetch_sub(1, Ordering::Relaxed);
         }
         drop(subs);
-        self.total_clients.fetch_sub(1, Ordering::Relaxed);
+        if sub.is_rtp {
+            self.worker_for(&sub.source_id)
+                .send(WorkerCmd::CleanupCheck);
+        }
     }
 
     pub fn status(&self) -> Vec<ChannelInfo> {
@@ -338,24 +396,10 @@ fn make_udp_socket(rcvbuf: usize) -> std::io::Result<Socket> {
     Ok(sock)
 }
 
-fn poll_readable(fds: &[i32], timeout_ms: i32, ready: &mut [bool; 4]) {
-    let mut pfds = [libc::pollfd {
-        fd: -1,
-        events: libc::POLLIN,
-        revents: 0,
-    }; 4];
-    for (i, &fd) in fds.iter().enumerate() {
-        pfds[i].fd = fd;
-    }
-    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
-    for i in 0..4 {
-        ready[i] = rc > 0 && i < fds.len() && pfds[i].revents & libc::POLLIN != 0;
-    }
-}
-
 /// Reusable recvmmsg scratch: one syscall drains up to 32 datagrams.
 /// Buffers are 2048 bytes (RTP/TS packets are ~1316); oversized
-/// datagrams are reported via `truncated` and re-read with recv_from.
+/// datagrams are flagged `truncated` and dropped (counted in stats):
+/// a >2048-byte RTP/TS datagram is not valid on these lines.
 struct RecvBatch {
     bufs: Vec<[u8; 2048]>,
     lens: [usize; 32],
@@ -491,6 +535,10 @@ struct Upstream {
     pending_packets: u64,
     pending_bytes: u64,
     last_tick: Instant,
+    /// Batches ready for distribution by the owning worker.
+    flushed: Vec<Arc<Vec<u8>>>,
+    /// Reclaimed batch buffer for reuse (avoids a 64KB alloc/flush).
+    spare_batch: Option<Vec<u8>>,
 }
 
 impl Upstream {
@@ -576,9 +624,13 @@ impl Upstream {
             self.batch_since = None;
             return;
         }
-        let batch = std::mem::replace(&mut self.out_batch, Vec::with_capacity(64 * 1024));
+        let spare = self
+            .spare_batch
+            .take()
+            .unwrap_or_else(|| Vec::with_capacity(64 * 1024));
+        let batch = std::mem::replace(&mut self.out_batch, spare);
         self.batch_since = None;
-        self.channel.broadcast_batch(&Arc::new(batch));
+        self.flushed.push(Arc::new(batch));
     }
 
     fn feed_reorder(&mut self, seq: Option<u16>, payload: &[u8]) {
@@ -1284,10 +1336,8 @@ fn create_huawei_fcc_session(
 
 fn run_channel(channel: Arc<Channel>, cfg: Arc<Config>, source: ChannelSource) {
     let result = match &source {
-        ChannelSource::Rtp { fcc, fec_port, .. } => {
-            run_channel_inner(&channel, &cfg, *fcc, *fec_port)
-        }
         ChannelSource::Rtsp { url, query } => run_rtsp_channel(&channel, &cfg, url, query),
+        ChannelSource::Rtp { .. } => Err("RTP channels run in epoll workers".to_string()),
     };
     if let Err(e) = result {
         log(&format!("channel {} ended: {e}", channel.label));
@@ -1328,6 +1378,40 @@ fn run_rtsp_channel(
     );
     let mut buf = vec![0u8; 65536];
     let mut last_data = Instant::now();
+    // Same batching as the RTP worker path: accumulate up to
+    // 64KB / 32ms, reuse the buffer when subscribers release it.
+    let mut out: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut batch_since: Option<Instant> = None;
+    let mut pending_packets: u64 = 0;
+    let mut pending_bytes: u64 = 0;
+    macro_rules! flush {
+        () => {
+            if pending_packets > 0 {
+                channel
+                    .stats
+                    .packets_in
+                    .fetch_add(pending_packets, Ordering::Relaxed);
+                channel
+                    .stats
+                    .bytes_in
+                    .fetch_add(pending_bytes, Ordering::Relaxed);
+                pending_packets = 0;
+                pending_bytes = 0;
+            }
+            if !out.is_empty() {
+                let batch = Arc::new(std::mem::replace(
+                    &mut out,
+                    Vec::with_capacity(64 * 1024),
+                ));
+                channel.broadcast_batch(&batch);
+                if let Ok(mut v) = Arc::try_unwrap(batch) {
+                    v.clear();
+                    out = v;
+                }
+            }
+            batch_since = None;
+        };
+    }
     loop {
         if channel.client_count() == 0 {
             break;
@@ -1336,15 +1420,21 @@ fn run_rtsp_channel(
             Ok(n) if n > 0 => {
                 last_data = Instant::now();
                 if let Some((seq, payload)) = strip_media(&buf[..n]) {
-                    channel.stats.packets_in.fetch_add(1, Ordering::Relaxed);
-                    channel.stats.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
-                    let mut out = Vec::with_capacity(payload.len());
+                    pending_packets += 1;
+                    pending_bytes += n as u64;
+                    if batch_since.is_none() {
+                        batch_since = Some(Instant::now());
+                    }
                     match seq {
                         Some(s) => reorder.push(s, payload, &mut out),
                         None => out.extend_from_slice(payload),
                     }
-                    if !out.is_empty() {
-                        channel.broadcast_batch(&Arc::new(out));
+                    if out.len() >= 64 * 1024
+                        || batch_since
+                            .map(|t| t.elapsed() >= Duration::from_millis(32))
+                            .unwrap_or(false)
+                    {
+                        flush!();
                     }
                 }
             }
@@ -1353,11 +1443,8 @@ fn run_rtsp_channel(
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut =>
             {
-                let mut out = Vec::new();
                 reorder.poll_timeout(&mut out);
-                if !out.is_empty() {
-                    channel.broadcast_batch(&Arc::new(out));
-                }
+                flush!();
                 if last_data.elapsed() > Duration::from_secs(15) {
                     return Err("RTSP stream stalled (15s no data)".to_string());
                 }
@@ -1368,12 +1455,15 @@ fn run_rtsp_channel(
     Ok(())
 }
 
-fn run_channel_inner(
+/// Build the upstream state machine for an RTP channel: multicast
+/// socket bound to the group, optional FEC socket, FCC session or
+/// immediate multicast join. Driven afterwards by an epoll worker.
+fn new_upstream(
     channel: &Arc<Channel>,
     cfg: &Arc<Config>,
     fcc_server: Option<(SocketAddrV4, FccKind)>,
     fec_port: Option<u16>,
-) -> Result<(), String> {
+) -> Result<Upstream, String> {
     // Multicast socket: bound to the group port, joined later if FCC.
     let mcast = make_udp_socket(cfg.udp_rcvbuf_size).map_err(|e| e.to_string())?;
     if let Some(name) = cfg.multicast_interface() {
@@ -1414,6 +1504,8 @@ fn run_channel_inner(
         pending_packets: 0,
         pending_bytes: 0,
         last_tick: Instant::now(),
+        flushed: Vec::new(),
+        spare_batch: None,
     };
     if let Some(fp) = fec_port {
         match make_udp_socket(cfg.udp_rcvbuf_size) {
@@ -1473,87 +1565,8 @@ fn run_channel_inner(
         }
     }
 
-    let mut buf = vec![0u8; 65536];
-    let mut batch = RecvBatch::new();
-    loop {
-        if channel.client_count() == 0 {
-            break;
-        }
-        // fd list: [multicast, fcc-signal?, fcc-media? (Huawei), fec?]
-        let mut fds = [up.mcast_sock.as_raw_fd(), -1, -1, -1];
-        let mut nfds = 1usize;
-        let mut media_idx = usize::MAX;
-        let mut fec_idx = usize::MAX;
-        if let Some(fd) = up.fcc.as_ref().and_then(|f| f.sock.as_ref().map(|s| s.as_raw_fd())) {
-            fds[nfds] = fd;
-            nfds += 1;
-        }
-        if let Some(fd) = up
-            .fcc
-            .as_ref()
-            .and_then(|f| f.media_sock.as_ref().map(|s| s.as_raw_fd()))
-        {
-            media_idx = nfds;
-            fds[nfds] = fd;
-            nfds += 1;
-        }
-        if let Some(fd) = up.fec_sock.as_ref().map(|s| s.as_raw_fd()) {
-            fec_idx = nfds;
-            fds[nfds] = fd;
-            nfds += 1;
-        }
-        let mut ready = [false; 4];
-        poll_readable(&fds[..nfds], 20, &mut ready);
-        drain_sockets(
-            &mut up,
-            &mut batch,
-            &mut buf,
-            ready[0],
-            nfds > 1 && ready[1],
-            media_idx != usize::MAX && ready[media_idx],
-            fec_idx != usize::MAX && ready[fec_idx],
-        )?;
-
-        // Accumulation window: hold the batch up to ~8ms collecting
-        // more packets so broadcast + writer wakeups happen ~200x/s
-        // instead of per packet (~1200x/s). Added latency <=8ms, far
-        // below a frame. Only FCC signalling states (Requested /
-        // UnicastPending / McastRequested) flush immediately; the
-        // unicast burst itself is steady media and accumulates too
-        // (it fills 128KB quickly anyway during the initial burst).
-        let steady = matches!(
-            up.fcc.as_ref().map(|f| f.state),
-            None | Some(FccState::Done) | Some(FccState::UnicastActive)
-        );
-        if steady && !up.out_batch.is_empty() && up.out_batch.len() < 128 * 1024 {
-            // One sleep, then one drain: ~110 iterations/s/channel
-            // instead of waking per packet. Socket buffers hold the
-            // ~9 packets that arrive meanwhile.
-            std::thread::sleep(Duration::from_millis(8));
-            drain_sockets(&mut up, &mut batch, &mut buf, true, false, false, true)?;
-        }
-        if !up.out_batch.is_empty() {
-            up.flush_batch();
-        }
-        if up.last_tick.elapsed() >= Duration::from_millis(10) {
-            up.last_tick = Instant::now();
-            up.tick()?;
-            if !up.out_batch.is_empty() {
-                up.flush_batch();
-            }
-        }
-    }
-    up.leave_multicast();
-    // Best-effort forced termination so the server stops bursting.
-    if let Some(f) = up.fcc.as_ref() {
-        if !f.term_sent && f.sock.is_some() {
-            let term = f.termination(0, channel.key.group);
-            let _ = f.send_triple(&term, f.server);
-        }
-    }
-    Ok(())
+    Ok(up)
 }
-
 
 /// Drain ready sockets with recvmmsg (32 datagrams per syscall),
 /// feeding media into the upstream batch buffer.
@@ -1636,6 +1649,776 @@ fn drain_sockets(
     }
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Epoll workers: a small pool of threads (cfg.workers, C-version
+// semantics) each owning many RTP channels and their HTTP clients.
+// No per-channel / per-client threads, no mpsc hop for media: the
+// worker that receives UDP also writev()s to clients.
+// ---------------------------------------------------------------------------
+
+enum WorkerCmd {
+    EnsureChannel {
+        channel: Arc<Channel>,
+        source: ChannelSource,
+    },
+    AddClient {
+        channel: Arc<Channel>,
+        source: ChannelSource,
+        stream: std::net::TcpStream,
+        peer: String,
+    },
+    CleanupCheck,
+}
+
+#[derive(Clone)]
+struct WorkerHandle {
+    tx: std::sync::mpsc::Sender<WorkerCmd>,
+    wake_fd: i32,
+}
+
+impl WorkerHandle {
+    fn send(&self, cmd: WorkerCmd) {
+        if self.tx.send(cmd).is_ok() {
+            let one: u64 = 1;
+            unsafe {
+                libc::write(
+                    self.wake_fd,
+                    &one as *const u64 as *const libc::c_void,
+                    8,
+                );
+            }
+        }
+    }
+}
+
+fn spawn_worker(idx: usize, cfg: Arc<Config>, total_clients: Arc<AtomicUsize>) -> WorkerHandle {
+    let wake_fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+    let (tx, rx) = std::sync::mpsc::channel::<WorkerCmd>();
+    std::thread::Builder::new()
+        .name(format!("worker-{idx}"))
+        .stack_size(4 * 1024 * 1024)
+        .spawn(move || run_worker(cfg, total_clients, wake_fd, rx))
+        .expect("spawn epoll worker");
+    WorkerHandle { tx, wake_fd }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FdKind {
+    Mcast,
+    Fcc,
+    FccMedia,
+    Fec,
+    Client(u64),
+}
+
+struct WClient {
+    stream: std::net::TcpStream,
+    queue: std::collections::VecDeque<Arc<Vec<u8>>>,
+    offset: usize,
+    peer: String,
+    sent: u64,
+    header_len: u64,
+    dropped: u64,
+    awaiting_first: Option<Instant>,
+    close_after_write: bool,
+    want_write: bool,
+}
+
+struct WChan {
+    channel: Arc<Channel>,
+    up: Upstream,
+    clients: HashMap<u64, WClient>,
+    /// fd -> (epoll token, registered events)
+    registered: HashMap<i32, (u64, u32)>,
+    masked: bool,
+}
+
+impl Upstream {
+    fn steady(&self) -> bool {
+        matches!(
+            self.fcc.as_ref().map(|f| f.state),
+            None | Some(FccState::Done) | Some(FccState::UnicastActive)
+        )
+    }
+    fn maybe_flush(&mut self) {
+        self.maybe_flush_forced(false);
+    }
+    /// Batching window mirrors the C send-queue threshold (64KB):
+    /// at ~11Mbps that is ~46ms of stream, capped here at 32ms.
+    /// Startup (a client awaiting its first bytes) flushes at once.
+    fn maybe_flush_forced(&mut self, force: bool) {
+        if self.out_batch.is_empty() {
+            return;
+        }
+        let age_ok = self
+            .batch_since
+            .map(|t| t.elapsed() >= Duration::from_millis(32))
+            .unwrap_or(true);
+        if force || !self.steady() || self.out_batch.len() >= 64 * 1024 || age_ok {
+            self.flush_batch();
+        }
+    }
+}
+
+struct Worker {
+    cfg: Arc<Config>,
+    total_clients: Arc<AtomicUsize>,
+    epfd: i32,
+    wake_fd: i32,
+    rx: std::sync::mpsc::Receiver<WorkerCmd>,
+    channels: HashMap<String, WChan>,
+    tokens: HashMap<u64, (String, FdKind)>,
+    next_token: u64,
+    next_client: u64,
+    headers: Arc<Vec<u8>>,
+    batch: RecvBatch,
+    buf: Vec<u8>,
+}
+
+fn epoll_ctl(epfd: i32, op: i32, fd: i32, events: u32, token: u64) {
+    let mut ev: libc::epoll_event = unsafe { std::mem::zeroed() };
+    ev.events = events;
+    ev.u64 = token;
+    unsafe {
+        libc::epoll_ctl(epfd, op, fd, &mut ev);
+    }
+}
+
+impl Worker {
+    fn headers(&self) -> Arc<Vec<u8>> {
+        self.headers.clone()
+    }
+
+    fn ensure_channel(
+        &mut self,
+        channel: Arc<Channel>,
+        source: &ChannelSource,
+    ) -> Result<String, String> {
+        let source_id = source.id();
+        if self.channels.contains_key(&source_id) {
+            return Ok(source_id);
+        }
+        let (fcc, fec_port) = match source {
+            ChannelSource::Rtp { fcc, fec_port, .. } => (*fcc, *fec_port),
+            ChannelSource::Rtsp { .. } => return Err("RTSP not in worker".to_string()),
+        };
+        let up = new_upstream(&channel, &self.cfg, fcc, fec_port)?;
+        self.channels.insert(
+            source_id.clone(),
+            WChan {
+                channel,
+                up,
+                clients: HashMap::new(),
+                registered: HashMap::new(),
+                masked: false,
+            },
+        );
+        self.sync_registrations(&source_id);
+        Ok(source_id)
+    }
+
+    fn fail_channel(&mut self, channel: &Arc<Channel>, why: &str) {
+        log(&format!("channel {} ended: {why}", channel.label));
+        channel.alive.store(false, Ordering::Relaxed);
+        let n_subs = {
+            let mut subs = channel.subs.lock().unwrap();
+            let n = subs.len();
+            subs.clear();
+            n
+        };
+        if n_subs > 0 {
+            channel.subs_count.fetch_sub(n_subs, Ordering::Relaxed);
+            self.total_clients.fetch_sub(n_subs, Ordering::Relaxed);
+        }
+    }
+
+    fn handle_cmd(&mut self, cmd: WorkerCmd) {
+        match cmd {
+            WorkerCmd::EnsureChannel { channel, source } => {
+                if let Err(e) = self.ensure_channel(channel.clone(), &source) {
+                    self.fail_channel(&channel, &e);
+                }
+            }
+            WorkerCmd::AddClient {
+                channel,
+                source,
+                stream,
+                peer,
+            } => {
+                let label = channel.label.clone();
+                match self.ensure_channel(channel.clone(), &source) {
+                    Ok(source_id) => {
+                        let _ = stream.set_nonblocking(true);
+                        let _ = stream.set_nodelay(true);
+                        let id = self.next_client;
+                        self.next_client += 1;
+                        let headers = self.headers();
+                        let header_len = headers.len() as u64;
+                        if let Some(wc) = self.channels.get_mut(&source_id) {
+                            wc.clients.insert(
+                                id,
+                                WClient {
+                                    stream,
+                                    queue: std::collections::VecDeque::new(),
+                                    offset: 0,
+                                    peer,
+                                    sent: 0,
+                                    header_len,
+                                    dropped: 0,
+                                    awaiting_first: Some(Instant::now()),
+                                    close_after_write: false,
+                                    want_write: false,
+                                },
+                            );
+                        }
+                        self.sync_registrations(&source_id);
+                    }
+                    Err(e) => {
+                        // 503 + close; undo the manager pre-count.
+                        let _ = stream.set_nonblocking(true);
+                        let body = format!("channel unavailable: {e}\n");
+                        let resp = format!(
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        use std::io::Write;
+                        let mut s = stream;
+                        let _ = s.write_all(resp.as_bytes());
+                        channel.subs_count.fetch_sub(1, Ordering::Relaxed);
+                        self.total_clients.fetch_sub(1, Ordering::Relaxed);
+                        log(&format!("client {peer} -> {label} rejected: {e}"));
+                        self.fail_channel(&channel, &e);
+                    }
+                }
+            }
+            WorkerCmd::CleanupCheck => {}
+        }
+    }
+
+    fn should_mask(wc: &WChan) -> bool {
+        wc.up.steady()
+            && !wc.up.out_batch.is_empty()
+            && wc
+                .up
+                .batch_since
+                .map(|t| t.elapsed() < Duration::from_millis(32))
+                .unwrap_or(false)
+    }
+
+    /// Cheap dirty check so the hot path does not rebuild the
+    /// registration set on every packet batch / tick.
+    fn needs_sync(&self, source_id: &str) -> bool {
+        let Some(wc) = self.channels.get(source_id) else {
+            return false;
+        };
+        if Self::should_mask(wc) != wc.masked {
+            return true;
+        }
+        let mut desired_count = 1 + wc.clients.len();
+        if let Some(f) = wc.up.fcc.as_ref() {
+            if f.sock.is_some() {
+                desired_count += 1;
+            }
+            if f.media_sock.is_some() {
+                desired_count += 1;
+            }
+        }
+        if wc.up.fec_sock.is_some() {
+            desired_count += 1;
+        }
+        if wc.registered.len() != desired_count {
+            return true;
+        }
+        for c in wc.clients.values() {
+            match wc.registered.get(&c.stream.as_raw_fd()) {
+                Some((_, ev)) => {
+                    let want_out = ev & libc::EPOLLOUT as u32 != 0;
+                    if want_out != c.want_write {
+                        return true;
+                    }
+                }
+                None => return true,
+            }
+        }
+        false
+    }
+
+    fn maybe_sync(&mut self, source_id: &str) {
+        if self.needs_sync(source_id) {
+            self.sync_registrations(source_id);
+        }
+    }
+
+    fn sync_registrations(&mut self, source_id: &str) {
+        // Desired (fd, kind, events) set.
+        let mut desired: Vec<(i32, FdKind, u32)> = Vec::new();
+        if let Some(wc) = self.channels.get(source_id) {
+            let masked = Self::should_mask(wc);
+            let media_events = if masked { 0 } else { libc::EPOLLIN as u32 };
+            desired.push((wc.up.mcast_sock.as_raw_fd(), FdKind::Mcast, media_events));
+            if let Some(f) = wc.up.fcc.as_ref() {
+                if let Some(s) = f.sock.as_ref() {
+                    // Telecom FCC carries media on the signalling
+                    // socket; mask it too during steady unicast or
+                    // epoll wakes per packet. A sync notification
+                    // delayed by one batch window (<=32ms) is fine.
+                    desired.push((s.as_raw_fd(), FdKind::Fcc, media_events));
+                }
+                if let Some(s) = f.media_sock.as_ref() {
+                    desired.push((s.as_raw_fd(), FdKind::FccMedia, media_events));
+                }
+            }
+            if let Some(s) = wc.up.fec_sock.as_ref() {
+                desired.push((s.as_raw_fd(), FdKind::Fec, libc::EPOLLIN as u32));
+            }
+            for (id, c) in wc.clients.iter() {
+                let mut ev = (libc::EPOLLIN | libc::EPOLLRDHUP) as u32;
+                if c.want_write {
+                    ev |= libc::EPOLLOUT as u32;
+                }
+                desired.push((c.stream.as_raw_fd(), FdKind::Client(*id), ev));
+            }
+        }
+        let wc = match self.channels.get_mut(source_id) {
+            Some(w) => w,
+            None => return,
+        };
+        wc.masked = Self::should_mask(wc);
+        // Remove stale.
+        let desired_fds: std::collections::HashSet<i32> =
+            desired.iter().map(|d| d.0).collect();
+        let stale: Vec<i32> = wc
+            .registered
+            .keys()
+            .filter(|fd| !desired_fds.contains(fd))
+            .copied()
+            .collect();
+        for fd in stale {
+            if let Some((token, _)) = wc.registered.remove(&fd) {
+                epoll_ctl(self.epfd, libc::EPOLL_CTL_DEL, fd, 0, token);
+                self.tokens.remove(&token);
+            }
+        }
+        for (fd, kind, events) in desired {
+            match wc.registered.get(&fd).copied() {
+                Some((token, old_events)) => {
+                    if old_events != events {
+                        epoll_ctl(self.epfd, libc::EPOLL_CTL_MOD, fd, events, token);
+                        wc.registered.insert(fd, (token, events));
+                    }
+                    self.tokens.insert(token, (source_id.to_string(), kind));
+                }
+                None => {
+                    let token = self.next_token;
+                    self.next_token += 1;
+                    epoll_ctl(self.epfd, libc::EPOLL_CTL_ADD, fd, events, token);
+                    wc.registered.insert(fd, (token, events));
+                    self.tokens.insert(token, (source_id.to_string(), kind));
+                }
+            }
+        }
+    }
+
+    fn close_client(&mut self, source_id: &str, client_id: u64) {
+        let removed = match self.channels.get_mut(source_id) {
+            Some(wc) => wc.clients.remove(&client_id).map(|c| (c, wc.channel.clone())),
+            None => None,
+        };
+        if let Some((c, channel)) = removed {
+            log(&format!(
+                "client {} disconnected from {} after {} bytes (dropped_slow={})",
+                c.peer,
+                channel.label,
+                c.sent.saturating_sub(c.header_len),
+                c.dropped
+            ));
+            channel.subs_count.fetch_sub(1, Ordering::Relaxed);
+            self.total_clients.fetch_sub(1, Ordering::Relaxed);
+        }
+        self.sync_registrations(source_id);
+    }
+
+    /// Try to write queued batches; returns false if client is dead.
+    fn write_client(c: &mut WClient) -> bool {
+        loop {
+            if c.queue.is_empty() {
+                c.want_write = false;
+                return !c.close_after_write;
+            }
+            let mut iovs = [libc::iovec {
+                iov_base: std::ptr::null_mut(),
+                iov_len: 0,
+            }; 16];
+            let mut n_iov = 0;
+            for (i, b) in c.queue.iter().take(16).enumerate() {
+                let skip = if i == 0 { c.offset } else { 0 };
+                iovs[i].iov_base = unsafe { b.as_ptr().add(skip) } as *mut libc::c_void;
+                iovs[i].iov_len = b.len() - skip;
+                n_iov += 1;
+            }
+            let rc = unsafe {
+                libc::writev(
+                    c.stream.as_raw_fd(),
+                    iovs.as_ptr(),
+                    n_iov as i32,
+                )
+            };
+            if rc < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if e.kind() == std::io::ErrorKind::WouldBlock {
+                    c.want_write = true;
+                    return true;
+                }
+                return false;
+            }
+            if rc == 0 {
+                c.want_write = true;
+                return true;
+            }
+            let mut n = rc as usize;
+            c.sent += n as u64;
+            while n > 0 {
+                let front_len = c.queue.front().map(|b| b.len() - c.offset).unwrap_or(0);
+                if n >= front_len {
+                    n -= front_len;
+                    c.queue.pop_front();
+                    c.offset = 0;
+                } else {
+                    c.offset += n;
+                    n = 0;
+                }
+            }
+        }
+    }
+
+    fn distribute(&mut self, source_id: &str) {
+        let batches: Vec<Arc<Vec<u8>>> = match self.channels.get_mut(source_id) {
+            Some(wc) => std::mem::take(&mut wc.up.flushed),
+            None => return,
+        };
+        if batches.is_empty() {
+            return;
+        }
+        let headers = self.headers();
+        let mut dead: Vec<u64> = Vec::new();
+        if let Some(wc) = self.channels.get_mut(source_id) {
+            for batch in &batches {
+                wc.channel.broadcast_batch(batch);
+                let mut epoll_sent = 0u64;
+                for (_id, c) in wc.clients.iter_mut() {
+                    if c.awaiting_first.is_some() {
+                        c.awaiting_first = None;
+                        c.queue.push_back(headers.clone());
+                    }
+                    if c.queue.len() >= 64 {
+                        c.dropped += 1;
+                        wc.channel
+                            .stats
+                            .dropped_slow
+                            .fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        c.queue.push_back(batch.clone());
+                        epoll_sent += 1;
+                    }
+                }
+                if epoll_sent > 0 {
+                    wc.channel
+                        .stats
+                        .bytes_out
+                        .fetch_add(batch.len() as u64 * epoll_sent, Ordering::Relaxed);
+                }
+            }
+            for (id, c) in wc.clients.iter_mut() {
+                if !c.queue.is_empty() && !Self::write_client(c) {
+                    dead.push(*id);
+                }
+            }
+        }
+        for id in dead {
+            self.close_client(source_id, id);
+        }
+        // Reclaim batch buffers whose clones are all released
+        // (mpsc subscribers may still hold some; those just drop).
+        if let Some(wc) = self.channels.get_mut(source_id) {
+            for batch in batches {
+                if let Ok(mut v) = Arc::try_unwrap(batch) {
+                    if v.capacity() >= 16 * 1024 && wc.up.spare_batch.is_none() {
+                        v.clear();
+                        wc.up.spare_batch = Some(v);
+                    }
+                }
+            }
+        }
+        self.maybe_sync(source_id);
+    }
+
+    fn teardown_channel(&mut self, source_id: &str, why: Option<String>) {
+        if let Some(mut wc) = self.channels.remove(source_id) {
+            for (fd, (token, _)) in wc.registered.drain() {
+                epoll_ctl(self.epfd, libc::EPOLL_CTL_DEL, fd, 0, token);
+                self.tokens.remove(&token);
+            }
+            wc.up.leave_multicast();
+            if let Some(f) = wc.up.fcc.as_ref() {
+                if !f.term_sent && f.sock.is_some() {
+                    let term = f.termination(0, wc.channel.key.group);
+                    let _ = f.send_triple(&term, f.server);
+                }
+            }
+            let channel = wc.channel.clone();
+            // Close any remaining clients (error teardown).
+            let client_ids: Vec<u64> = wc.clients.keys().copied().collect();
+            for id in client_ids {
+                if let Some(c) = wc.clients.remove(&id) {
+                    log(&format!(
+                        "client {} disconnected from {} after {} bytes (dropped_slow={})",
+                        c.peer,
+                        channel.label,
+                        c.sent.saturating_sub(c.header_len),
+                        c.dropped
+                    ));
+                    channel.subs_count.fetch_sub(1, Ordering::Relaxed);
+                    self.total_clients.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+            match why {
+                Some(e) => log(&format!("channel {} ended: {e}", channel.label)),
+                None => log(&format!("channel {} ended (no clients)", channel.label)),
+            }
+            channel.alive.store(false, Ordering::Relaxed);
+            let n_subs = {
+                let mut subs = channel.subs.lock().unwrap();
+                let n = subs.len();
+                subs.clear();
+                n
+            };
+            if n_subs > 0 {
+                channel.subs_count.fetch_sub(n_subs, Ordering::Relaxed);
+                self.total_clients.fetch_sub(n_subs, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn tick_all(&mut self) {
+        let ids: Vec<String> = self.channels.keys().cloned().collect();
+        for source_id in ids {
+            // Timers + flush.
+            let mut err: Option<String> = None;
+            if let Some(wc) = self.channels.get_mut(&source_id) {
+                if wc.up.last_tick.elapsed() >= Duration::from_millis(10) {
+                    wc.up.last_tick = Instant::now();
+                    if let Err(e) = wc.up.tick() {
+                        err = Some(e);
+                    }
+                }
+                let startup = wc.clients.values().any(|c| c.awaiting_first.is_some());
+                wc.up.maybe_flush_forced(startup);
+            }
+            if let Some(e) = err {
+                self.distribute(&source_id);
+                self.teardown_channel(&source_id, Some(e));
+                continue;
+            }
+            self.distribute(&source_id);
+            // Awaiting-first deadlines -> 503.
+            let mut dead: Vec<u64> = Vec::new();
+            if let Some(wc) = self.channels.get_mut(&source_id) {
+                for (id, c) in wc.clients.iter_mut() {
+                    if let Some(since) = c.awaiting_first {
+                        if since.elapsed() >= Duration::from_secs(5) {
+                            c.awaiting_first = None;
+                            let body = "no stream data (channel unavailable or FCC/multicast not flowing)\n";
+                            c.queue.push_back(Arc::new(
+                                format!(
+                                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                )
+                                .into_bytes(),
+                            ));
+                            c.close_after_write = true;
+                            if !Self::write_client(c) {
+                                dead.push(*id);
+                            }
+                        }
+                    }
+                }
+            }
+            for id in dead {
+                self.close_client(&source_id, id);
+            }
+            self.maybe_sync(&source_id);
+            // Reap empty channels.
+            let empty = self
+                .channels
+                .get(&source_id)
+                .map(|wc| wc.clients.is_empty() && wc.channel.client_count() == 0)
+                .unwrap_or(false);
+            if empty {
+                self.teardown_channel(&source_id, None);
+            }
+        }
+    }
+
+    fn on_udp(&mut self, source_id: &str, kind: FdKind) {
+        let result = match self.channels.get_mut(source_id) {
+            Some(wc) => drain_sockets(
+                &mut wc.up,
+                &mut self.batch,
+                &mut self.buf,
+                kind == FdKind::Mcast,
+                kind == FdKind::Fcc,
+                kind == FdKind::FccMedia,
+                kind == FdKind::Fec,
+            ),
+            None => return,
+        };
+        if let Err(e) = result {
+            self.distribute(source_id);
+            self.teardown_channel(source_id, Some(e));
+            return;
+        }
+        if let Some(wc) = self.channels.get_mut(source_id) {
+            let startup = wc.clients.values().any(|c| c.awaiting_first.is_some());
+            wc.up.maybe_flush_forced(startup);
+        }
+        self.distribute(source_id);
+        self.maybe_sync(source_id);
+    }
+
+    fn on_client_event(&mut self, source_id: &str, client_id: u64, events: u32) {
+        let mut dead = false;
+        if events & (libc::EPOLLHUP | libc::EPOLLERR) as u32 != 0 {
+            dead = true;
+        } else {
+            if let Some(wc) = self.channels.get_mut(source_id) {
+                if let Some(c) = wc.clients.get_mut(&client_id) {
+                    if events & libc::EPOLLOUT as u32 != 0 {
+                        if !Self::write_client(c) {
+                            dead = true;
+                        }
+                    }
+                    if !dead && events & (libc::EPOLLIN | libc::EPOLLRDHUP) as u32 != 0 {
+                        // Peek: 0 = peer closed.
+                        let mut byte = [0u8; 1];
+                        let n = unsafe {
+                            libc::recv(
+                                c.stream.as_raw_fd(),
+                                byte.as_mut_ptr() as *mut libc::c_void,
+                                1,
+                                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                            )
+                        };
+                        if n == 0 {
+                            dead = true;
+                        } else if n < 0 {
+                            let e = std::io::Error::last_os_error();
+                            if e.kind() != std::io::ErrorKind::WouldBlock
+                                && e.raw_os_error() != Some(libc::EAGAIN)
+                            {
+                                dead = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if dead {
+            self.close_client(source_id, client_id);
+        } else {
+            self.maybe_sync(source_id);
+        }
+    }
+
+    fn run(&mut self) {
+        epoll_ctl(
+            self.epfd,
+            libc::EPOLL_CTL_ADD,
+            self.wake_fd,
+            libc::EPOLLIN as u32,
+            0,
+        );
+        let mut events: [libc::epoll_event; 64] = unsafe { std::mem::zeroed() };
+        loop {
+            let timeout = if self.channels.is_empty() { -1 } else { 10 };
+            let rc = unsafe {
+                libc::epoll_wait(self.epfd, events.as_mut_ptr(), 64, timeout)
+            };
+            if rc > 0 {
+                for ev in events.iter().take(rc as usize) {
+                    let token = ev.u64;
+                    if token == 0 {
+                        let mut v: u64 = 0;
+                        unsafe {
+                            libc::read(
+                                self.wake_fd,
+                                &mut v as *mut u64 as *mut libc::c_void,
+                                8,
+                            );
+                        }
+                        while let Ok(cmd) = self.rx.try_recv() {
+                            self.handle_cmd(cmd);
+                        }
+                        continue;
+                    }
+                    let Some((source_id, kind)) = self.tokens.get(&token).cloned() else {
+                        continue;
+                    };
+                    match kind {
+                        FdKind::Client(id) => {
+                            self.on_client_event(&source_id, id, ev.events)
+                        }
+                        _ => self.on_udp(&source_id, kind),
+                    }
+                }
+            }
+            if !self.channels.is_empty() {
+                self.tick_all();
+            }
+        }
+    }
+}
+
+fn run_worker(
+    cfg: Arc<Config>,
+    total_clients: Arc<AtomicUsize>,
+    wake_fd: i32,
+    rx: std::sync::mpsc::Receiver<WorkerCmd>,
+) {
+    let epfd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+    if epfd < 0 {
+        log("epoll_create1 failed; worker exiting");
+        return;
+    }
+    let cors = cfg.cors_allow_origin.as_deref().unwrap_or("*").to_string();
+    let headers = Arc::new(
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: {cors}\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes(),
+    );
+    let mut worker = Worker {
+        cfg,
+        headers,
+        total_clients,
+        epfd,
+        wake_fd,
+        rx,
+        channels: HashMap::new(),
+        tokens: HashMap::new(),
+        next_token: 1,
+        next_client: 1,
+        batch: RecvBatch::new(),
+        buf: vec![0u8; 65536],
+    };
+    worker.run();
+}
+
 
 fn key_port(channel: &Channel) -> u16 {
     channel.key.port

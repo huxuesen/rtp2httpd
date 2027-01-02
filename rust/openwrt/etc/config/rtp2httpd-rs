@@ -20,6 +20,7 @@ config instance 'main'
 
 	option mcast_rejoin_interval '30'
 	option maxclients '32'
+option workers '2'
 	option udp_rcvbuf_size '1048576'
 	option status_page_path '/status'
 
