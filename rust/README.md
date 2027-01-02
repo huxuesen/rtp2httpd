@@ -37,7 +37,11 @@
   发现（`--rtsp-stun-server` 解析兼容，见差距说明）。
 - 时移回看：catchup/playseek 等 query 参数按 C 版规则拼入
   RTSP URL。本地假 RTSP 服务器集成测试覆盖握手+收流；
-  **无真实运营商单播源实测**（临沂单播需鉴权 token）。
+  临沂中兴回看已实测可播（7 天时移）。
+- TCP interleaved 数据面批量收包：游标缓冲免 memmove、64KB
+  大读、payload 直写输出缓冲（无逐包分配/队列/重排），首批
+  立即下发、稳态 64KB/8ms 合并。OPTIONS+DESCRIBE 流水线
+  实测中兴边缘不响应第二个请求，已否决，握手保持顺序四步。
 
 ### 播放列表与具名服务
 - `--external-m3u <url>`（别名 `--m3u-url`）拉取上游清单，

@@ -1013,6 +1013,7 @@ fn is_rtcp_packet(buf: &[u8]) -> bool {
 // Control connection + handshake
 // ---------------------------------------------------------------------------
 
+#[derive(Debug)]
 enum FlowErr {
     Msg(String),
     /// 3xx redirect: new URL + credentials to carry over.
@@ -1028,8 +1029,12 @@ impl From<String> for FlowErr {
 struct Control {
     tcp: TcpStream,
     /// Unconsumed bytes from the control connection (interleaved frames
-    /// and/or a partial RTSP message).
+    /// and/or a partial RTSP message). `buf_pos` is a read cursor:
+    /// consuming advances it instead of `drain(..n)`, whose memmove made
+    /// deframing a 64KB read O(n^2) in the number of frames.
     buf: Vec<u8>,
+    buf_pos: usize,
+    scratch: Vec<u8>,
     /// Complete RTP packets already deframed from the control connection.
     pending: VecDeque<Vec<u8>>,
     cseq: u32,
@@ -1063,6 +1068,28 @@ impl Control {
         req
     }
 
+    fn data(&self) -> &[u8] {
+        &self.buf[self.buf_pos..]
+    }
+
+    fn advance(&mut self, n: usize) {
+        self.buf_pos += n;
+        if self.buf_pos == self.buf.len() {
+            self.buf.clear();
+            self.buf_pos = 0;
+        }
+    }
+
+    fn compact(&mut self) {
+        if self.buf_pos == self.buf.len() {
+            self.buf.clear();
+            self.buf_pos = 0;
+        } else if self.buf_pos >= 65536 {
+            self.buf.drain(..self.buf_pos);
+            self.buf_pos = 0;
+        }
+    }
+
     fn send(&mut self, bytes: &str) -> Result<(), FlowErr> {
         self.tcp
             .write_all(bytes.as_bytes())
@@ -1076,20 +1103,29 @@ impl Control {
             return Err("RTSP handshake timed out".to_string().into());
         }
         let _ = self.tcp.set_read_timeout(Some(remaining));
-        let mut chunk = [0u8; 8192];
-        match self.tcp.read(&mut chunk) {
+        self.compact();
+        // Split borrow: read into scratch, then append.
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let result = self.tcp.read(&mut scratch);
+        match result {
             Ok(0) => {
+                self.scratch = scratch;
                 self.closed = true;
                 Err("RTSP server closed the control connection".to_string().into())
             }
             Ok(n) => {
-                self.buf.extend_from_slice(&chunk[..n]);
+                self.buf.extend_from_slice(&scratch[..n]);
+                self.scratch = scratch;
                 Ok(())
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {
+                self.scratch = scratch;
                 Err("RTSP handshake timed out".to_string().into())
             }
-            Err(e) => Err(format!("RTSP receive failed: {e}").into()),
+            Err(e) => {
+                self.scratch = scratch;
+                Err(format!("RTSP receive failed: {e}").into())
+            }
         }
     }
 
@@ -1100,14 +1136,14 @@ impl Control {
         const METHODS: [&str; 3] = ["ANNOUNCE", "OPTIONS", "SET_PARAMETER"];
         let Some(method) = METHODS
             .iter()
-            .find(|m| self.buf.starts_with(m.as_bytes()))
+            .find(|m| self.data().starts_with(m.as_bytes()))
         else {
             return Ok(false);
         };
-        let Some(head_end) = find_subslice(&self.buf, b"\r\n\r\n").map(|i| i + 4) else {
+        let Some(head_end) = find_subslice(self.data(), b"\r\n\r\n").map(|i| i + 4) else {
             return Ok(false); // incomplete; caller reads more
         };
-        let head = String::from_utf8_lossy(&self.buf[..head_end]).into_owned();
+        let head = String::from_utf8_lossy(&self.data()[..head_end]).into_owned();
         let mut cseq = "0".to_string();
         let mut content_length = 0usize;
         for line in head.split("\r\n") {
@@ -1119,10 +1155,10 @@ impl Control {
                 }
             }
         }
-        if self.buf.len() < head_end + content_length {
+        if self.data().len() < head_end + content_length {
             return Ok(false);
         }
-        self.buf.drain(..head_end + content_length);
+        self.advance(head_end + content_length);
         let _ = self.send(&format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\n\r\n"));
         if *method == "ANNOUNCE" {
             return Err("RTSP server sent ANNOUNCE (stream ending)".to_string().into());
@@ -1134,22 +1170,22 @@ impl Control {
     /// and answering server requests along the way.
     fn read_response(&mut self, deadline: Instant) -> Result<Response, FlowErr> {
         loop {
-            match parse_interleaved(&self.buf) {
+            match parse_interleaved(self.data()) {
                 Interleaved::Frame { channel, payload, consumed } => {
                     if channel == self.rtp_channel {
-                        self.pending.push_back(self.buf[payload].to_vec());
+                        self.pending.push_back(self.data()[payload].to_vec());
                     } // RTCP channel: ignored, as in C
-                    self.buf.drain(..consumed);
+                    self.advance(consumed);
                     continue;
                 }
-                Interleaved::NeedMore if self.buf.first() == Some(&b'$') => {}
+                Interleaved::NeedMore if self.data().first() == Some(&b'$') => {}
                 _ => {
                     if self.consume_server_request()? {
                         continue;
                     }
-                    match parse_response(&self.buf)? {
+                    match parse_response(self.data())? {
                         Some((resp, consumed)) => {
-                            self.buf.drain(..consumed);
+                            self.advance(consumed);
                             if let Some(session) = resp.header("Session") {
                                 self.session_id =
                                     session.split(';').next().unwrap_or("").trim().to_string();
@@ -1318,7 +1354,14 @@ impl RtspStream {
         let mut current = merged;
         let mut carry_creds: Option<(String, String)> = None;
         for _ in 0..=MAX_REDIRECTS {
-            match handshake(&current, cfg, interface_ip, r2h_start.as_deref(), carry_creds.take()) {
+            let attempt = handshake(
+                &current,
+                cfg,
+                interface_ip,
+                r2h_start.as_deref(),
+                carry_creds.take(),
+            );
+            match attempt {
                 Ok(stream) => return Ok(stream),
                 Err(FlowErr::Redirect(location, creds)) => {
                     current = location;
@@ -1394,16 +1437,40 @@ impl RtspStream {
     /// Process buffered control bytes: deframe interleaved RTP, answer
     /// server requests, consume keepalive responses.
     fn process_control_buffer(&mut self) -> io::Result<()> {
+        self.process_control_buffer_into(None).map(|_| ())
+    }
+
+    /// Deframe buffered control bytes. With `sink`, RTP payloads are
+    /// stripped and appended straight to it (batch path: no per-packet
+    /// allocation or queue); without, packets queue in `pending`.
+    /// Returns (packets, wire bytes) delivered to the sink.
+    fn process_control_buffer_into(
+        &mut self,
+        mut sink: Option<&mut Vec<u8>>,
+    ) -> io::Result<(u64, u64)> {
+        let mut stats = (0u64, 0u64);
         loop {
-            match parse_interleaved(&self.control.buf) {
+            match parse_interleaved(self.control.data()) {
                 Interleaved::Frame { channel, payload, consumed } => {
                     if channel == self.control.rtp_channel {
-                        let packet = self.control.buf[payload].to_vec();
-                        self.control.pending.push_back(packet);
+                        match sink.as_deref_mut() {
+                            Some(out) => {
+                                let packet = &self.control.data()[payload];
+                                if let Some(ts) = strip_rtp_payload(packet) {
+                                    out.extend_from_slice(ts);
+                                    stats.0 += 1;
+                                    stats.1 += packet.len() as u64;
+                                }
+                            }
+                            None => {
+                                let packet = self.control.data()[payload].to_vec();
+                                self.control.pending.push_back(packet);
+                            }
+                        }
                     }
-                    self.control.buf.drain(..consumed);
+                    self.control.advance(consumed);
                 }
-                Interleaved::NeedMore => return Ok(()),
+                Interleaved::NeedMore => return Ok(stats),
                 Interleaved::NotInterleaved => {
                     match self.control.consume_server_request() {
                         Ok(true) => continue,
@@ -1411,11 +1478,11 @@ impl RtspStream {
                         Err(FlowErr::Msg(e)) => {
                             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, e))
                         }
-                        Err(FlowErr::Redirect(..)) => return Ok(()),
+                        Err(FlowErr::Redirect(..)) => return Ok(stats),
                     }
-                    match parse_response(&self.control.buf) {
+                    match parse_response(self.control.data()) {
                         Ok(Some((resp, consumed))) => {
-                            self.control.buf.drain(..consumed);
+                            self.control.advance(consumed);
                             if let Some(session) = resp.header("Session") {
                                 self.control.session_id =
                                     session.split(';').next().unwrap_or("").trim().to_string();
@@ -1438,23 +1505,24 @@ impl RtspStream {
                         Ok(None) => {
                             // Incomplete message, or garbage: resync to the
                             // next '$' / "RTSP/" if one is already buffered.
-                            let buf = &self.control.buf;
+                            let buf = self.control.data();
                             let starts_ok = buf.starts_with(b"RTSP/")
                                 || ["ANNOUNCE", "OPTIONS", "SET_PARAMETER"]
                                     .iter()
                                     .any(|m| buf.starts_with(m.as_bytes()) || m.as_bytes().starts_with(buf));
                             if starts_ok && buf.len() <= MAX_RESPONSE_BYTES {
-                                return Ok(());
+                                return Ok(stats);
                             }
                             let dollar = buf.iter().skip(1).position(|b| *b == b'$').map(|i| i + 1);
                             let rtsp = find_subslice(&buf[1.min(buf.len())..], b"RTSP/").map(|i| i + 1);
                             match [dollar, rtsp].into_iter().flatten().min() {
                                 Some(skip) => {
-                                    self.control.buf.drain(..skip);
+                                    self.control.advance(skip);
                                 }
                                 None => {
                                     self.control.buf.clear();
-                                    return Ok(());
+                                    self.control.buf_pos = 0;
+                                    return Ok(stats);
                                 }
                             }
                         }
@@ -1480,7 +1548,7 @@ impl RtspStream {
                 buf[..n].copy_from_slice(&packet[..n]);
                 return Ok(n);
             }
-            if !self.control.buf.is_empty() {
+            if !self.control.data().is_empty() {
                 self.process_control_buffer()?;
                 if !self.control.pending.is_empty() {
                     continue;
@@ -1557,9 +1625,12 @@ impl RtspStream {
             // Control connection: interleaved media / keepalive reply / EOF.
             if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
                 let _ = self.control.tcp.set_read_timeout(Some(Duration::from_millis(100)));
-                let mut chunk = [0u8; 16384];
-                match self.control.tcp.read(&mut chunk) {
+                self.control.compact();
+                let mut chunk = std::mem::take(&mut self.control.scratch);
+                let read_result = self.control.tcp.read(&mut chunk);
+                match read_result {
                     Ok(0) => {
+                        self.control.scratch = chunk;
                         self.control.closed = true;
                         self.process_control_buffer()?;
                         if self.control.pending.is_empty() && self.udp.is_none() {
@@ -1574,14 +1645,158 @@ impl RtspStream {
                     }
                     Ok(n) => {
                         self.control.buf.extend_from_slice(&chunk[..n]);
+                        self.control.scratch = chunk;
                         self.process_control_buffer()?;
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {}
-                    Err(e) => return Err(e),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {
+                        self.control.scratch = chunk;
+                    }
+                    Err(e) => {
+                        self.control.scratch = chunk;
+                        return Err(e);
+                    }
                 }
             }
         }
     }
+
+    /// True when media arrives TCP-interleaved on the control
+    /// connection (in-order by construction; no reorder needed).
+    pub fn is_tcp_interleaved(&self) -> bool {
+        self.udp.is_none()
+    }
+
+    /// Batch receive for TCP-interleaved streams: wait for the first
+    /// packet (read timeout applies), then drain everything already
+    /// available, appending stripped TS payloads directly to `out`.
+    /// Returns (packets, wire bytes). One poll + large reads replace
+    /// the per-packet poll/copy/queue path of `recv`.
+    pub fn recv_batch(&mut self, out: &mut Vec<u8>) -> io::Result<(u64, u64)> {
+        let deadline = self.read_timeout.map(|d| Instant::now() + d);
+        let mut stats = (0u64, 0u64);
+        // Anything already deframed/buffered first.
+        while let Some(packet) = self.control.pending.pop_front() {
+            if let Some(ts) = strip_rtp_payload(&packet) {
+                out.extend_from_slice(ts);
+                stats.0 += 1;
+                stats.1 += packet.len() as u64;
+            }
+        }
+        if !self.control.data().is_empty() {
+            let s = self.process_control_buffer_into(Some(out))?;
+            stats.0 += s.0;
+            stats.1 += s.1;
+        }
+        loop {
+            if self.control.closed {
+                if stats.0 > 0 {
+                    return Ok(stats);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "RTSP server closed the control connection",
+                ));
+            }
+            self.maybe_keepalive()?;
+            // Once we have data, only drain what is already readable.
+            let wait = if stats.0 > 0 {
+                Duration::ZERO
+            } else {
+                match deadline {
+                    Some(d) => {
+                        let left = d.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::WouldBlock,
+                                "RTSP read timed out",
+                            ));
+                        }
+                        left
+                    }
+                    None => Duration::from_secs(3600),
+                }
+            };
+            let mut pfd = libc::pollfd {
+                fd: self.control.tcp.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe {
+                libc::poll(&mut pfd, 1, wait.as_millis().min(i32::MAX as u128) as i32)
+            };
+            if rc < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
+            }
+            if rc == 0 {
+                if stats.0 > 0 {
+                    return Ok(stats);
+                }
+                continue;
+            }
+            if pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
+                continue;
+            }
+            let _ = self
+                .control
+                .tcp
+                .set_read_timeout(Some(Duration::from_millis(100)));
+            self.control.compact();
+            let mut chunk = std::mem::take(&mut self.control.scratch);
+            let read_result = self.control.tcp.read(&mut chunk);
+            match read_result {
+                Ok(0) => {
+                    self.control.scratch = chunk;
+                    self.control.closed = true;
+                }
+                Ok(n) => {
+                    self.control.buf.extend_from_slice(&chunk[..n]);
+                    self.control.scratch = chunk;
+                    let s = self.process_control_buffer_into(Some(out))?;
+                    stats.0 += s.0;
+                    stats.1 += s.1;
+                    // Keep draining while the socket stays readable,
+                    // bounded so one fast stream cannot starve others.
+                    if out.len() >= 256 * 1024 {
+                        return Ok(stats);
+                    }
+                }
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut =>
+                {
+                    self.control.scratch = chunk;
+                    if stats.0 > 0 {
+                        return Ok(stats);
+                    }
+                }
+                Err(e) => {
+                    self.control.scratch = chunk;
+                    return Err(e);
+                }
+            }
+        }
+    }
+}
+
+/// Strip the RTP header (or pass direct-MP2T through), mirroring
+/// channel::strip_media without the sequence number: TCP-interleaved
+/// delivery is in-order, so no reorder bookkeeping is needed.
+fn strip_rtp_payload(packet: &[u8]) -> Option<&[u8]> {
+    if let Some(hdr) = crate::rtp::parse_rtp(packet) {
+        let p = crate::rtp::payload(packet, &hdr);
+        if !p.is_empty() {
+            return Some(p);
+        }
+        return None;
+    }
+    if crate::rtp::looks_like_ts(packet) {
+        return Some(packet);
+    }
+    None
 }
 
 impl Drop for RtspStream {
@@ -1642,6 +1857,8 @@ fn handshake(
     let mut control = Control {
         tcp,
         buf: Vec::new(),
+        buf_pos: 0,
+        scratch: vec![0u8; 65536],
         pending: VecDeque::new(),
         cseq: 1,
         session_id: String::new(),
@@ -1656,20 +1873,21 @@ fn handshake(
     };
     let server_url = parsed.server_url.clone();
 
-    // OPTIONS
+    // DESCRIBE extra headers (Accept + x-NAT, in C order)
+    let mut describe_extra = String::from("Accept: application/sdp\r\n");
+    if let Some((ip, control_port)) = zte {
+        describe_extra.push_str(&x_nat_header(ip, control_port));
+    }
+    // NOTE: OPTIONS+DESCRIBE pipelining was tried and reverted:
+    // the ZTE edge answers OPTIONS but never the pipelined DESCRIBE,
+    // so the handshake stalls until timeout. Sequential it is.
     let resp = control.request("OPTIONS", &server_url, "", timeout)?;
     expect_ok(&resp, "OPTIONS")?;
     control.use_get_parameter = match resp.header("Public") {
         Some(public) => public.to_ascii_uppercase().contains("GET_PARAMETER"),
         None => true, // try GET_PARAMETER, fall back on error (C)
     };
-
-    // DESCRIBE (Accept + x-NAT, in C order)
-    let mut extra = String::from("Accept: application/sdp\r\n");
-    if let Some((ip, control_port)) = zte {
-        extra.push_str(&x_nat_header(ip, control_port));
-    }
-    let resp = control.request("DESCRIBE", &server_url, &extra, timeout)?;
+    let resp = control.request("DESCRIBE", &server_url, &describe_extra, timeout)?;
     expect_ok(&resp, "DESCRIBE")?;
     let sdp = String::from_utf8_lossy(&resp.body).into_owned();
     let setup_url = sdp_setup_url(&server_url, resp.header("Content-Base"), &sdp);
@@ -2264,5 +2482,55 @@ mod tests {
         // First attempt: preemptive Basic. Retry: Digest for OPTIONS + uri.
         assert!(reqs[0].contains("Authorization: Basic dXNlcjpwYXNz\r\n"), "{}", reqs[0]);
         assert!(reqs[1].contains("Authorization: Digest username=\"user\", realm=\"iptv\", nonce=\"abc123\""), "{}", reqs[1]);
+    }
+    #[test]
+    fn integration_tcp_recv_batch_strips_and_coalesces() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            while let Some(req) = read_request(&mut reader) {
+                let method = req.split_whitespace().next().unwrap_or("").to_string();
+                let cseq = cseq_of(&req).to_string();
+                match method.as_str() {
+                    "DESCRIBE" => {
+                        let sdp = "v=0\r\nm=video 0 RTP/AVP 33\r\na=control:t\r\n";
+                        write!(writer, "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Length: {}\r\n\r\n{sdp}", sdp.len()).unwrap();
+                    }
+                    "SETUP" => write!(writer, "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nSession: s1\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n").unwrap(),
+                    "PLAY" => {
+                        write!(writer, "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nSession: s1\r\n\r\n").unwrap();
+                        // Two RTP packets with TS payload, one write;
+                        // second frame split across writes.
+                        let mut frames = vec![b'$', 0, 0, 16, 0x80, 0x21, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+                        frames.extend_from_slice(&[0x47, 0x40, 0x00, 0x10]);
+                        frames.extend_from_slice(&[b'$', 0, 0, 16, 0x80, 0x21, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0x47]);
+                        writer.write_all(&frames).unwrap();
+                        writer.write_all(&[0x40, 0x00, 0x11]).unwrap();
+                    }
+                    "TEARDOWN" => break,
+                    _ => write!(writer, "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\n\r\n").unwrap(),
+                }
+            }
+        });
+        let url = format!("rtsp://127.0.0.1:{port}/live");
+        let mut stream = RtspStream::open(&url, "", &test_cfg()).unwrap();
+        assert!(stream.is_tcp_interleaved());
+        stream.set_read_timeout(Some(Duration::from_secs(3)));
+        let mut out = Vec::new();
+        let mut packets = 0;
+        while out.len() < 8 {
+            let (p, _b) = stream.recv_batch(&mut out).unwrap();
+            packets += p;
+        }
+        assert_eq!(packets, 2);
+        assert_eq!(out, vec![0x47, 0x40, 0x00, 0x10, 0x47, 0x40, 0x00, 0x11]);
+        stream.set_read_timeout(Some(Duration::from_millis(150)));
+        let err = stream.recv_batch(&mut out).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        drop(stream);
+        server.join().unwrap();
     }
 }

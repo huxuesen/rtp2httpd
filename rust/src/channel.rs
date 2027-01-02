@@ -1623,6 +1623,65 @@ fn run_rtsp_channel(
             batch_since = None;
         };
     }
+    // TCP-interleaved delivery is in-order: batch receive straight
+    // into the output buffer, no reorder, first batch flushed at
+    // once so the client sees bytes without waiting out the batch
+    // window. Steady state coalesces up to 64KB / 8ms.
+    if stream.is_tcp_interleaved() {
+        let mut first = true;
+        loop {
+            if channel.client_count() == 0 {
+                break;
+            }
+            match stream.recv_batch(&mut out) {
+                Ok((packets, bytes)) => {
+                    last_data = Instant::now();
+                    pending_packets += packets;
+                    pending_bytes += bytes;
+                    if batch_since.is_none() {
+                        batch_since = Some(Instant::now());
+                    }
+                    // Coalesce small drains briefly (not the first).
+                    while !first
+                        && out.len() < 64 * 1024
+                        && batch_since
+                            .map(|t| t.elapsed() < Duration::from_millis(8))
+                            .unwrap_or(false)
+                    {
+                        stream.set_read_timeout(Some(Duration::from_millis(8)));
+                        match stream.recv_batch(&mut out) {
+                            Ok((p2, b2)) => {
+                                pending_packets += p2;
+                                pending_bytes += b2;
+                                last_data = Instant::now();
+                            }
+                            Err(ref e)
+                                if e.kind() == std::io::ErrorKind::WouldBlock
+                                    || e.kind() == std::io::ErrorKind::TimedOut =>
+                            {
+                                break;
+                            }
+                            Err(e) => return Err(format!("RTSP recv: {e}")),
+                        }
+                    }
+                    stream.set_read_timeout(Some(Duration::from_millis(200)));
+                    flush!();
+                    first = false;
+                }
+                Err(ref e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    flush!();
+                    if last_data.elapsed() > Duration::from_secs(15) {
+                        return Err("RTSP stream stalled (15s no data)".to_string());
+                    }
+                }
+                Err(e) => return Err(format!("RTSP recv: {e}")),
+            }
+        }
+        return Ok(());
+    }
     loop {
         if channel.client_count() == 0 {
             break;

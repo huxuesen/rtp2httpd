@@ -67,7 +67,7 @@ jobs:
           # against the firmware feed never replaces it with the
           # C version. apk-tools has no epoch support, hence 99.
           # Bump the -r revision on every packaging change.
-          echo "PKGVER=99.${VER}-r10" >> "$GITHUB_ENV"
+          echo "PKGVER=99.${VER}-r11" >> "$GITHUB_ENV"
       - name: Assemble apk package root
         run: |
           set -eux
