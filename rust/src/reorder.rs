@@ -2,20 +2,25 @@
 //! drops duplicates/late packets, and skips gaps after a timeout or
 //! when the window fills up. Mirrors the intent of src/rtp_reorder.c
 //! with simpler policy (window 64 packets / 200ms by default).
+//!
+//! Hot-path design: deliverable payload bytes are appended straight
+//! into the caller's batch buffer (no per-packet allocation in the
+//! common in-order case). Out-of-order packets are parked in a
+//! fixed ring of slots indexed by `seq & mask`, like the C version.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::rtp::seq_diff;
 
 pub struct ReorderBuffer {
     window: usize,
+    mask: usize,
     timeout: Duration,
     /// Next sequence number to deliver; None before the first packet.
     next: Option<u16>,
-    /// Buffered out-of-order payloads keyed by distance from `next`.
-    buf: BTreeMap<i32, Arc<[u8]>>,
+    /// Ring slots for out-of-order payloads, indexed by seq & mask.
+    slots: Vec<Option<Box<[u8]>>>,
+    buffered: usize,
     /// When the current gap was first observed.
     gap_since: Option<Instant>,
     pub delivered: u64,
@@ -26,11 +31,15 @@ pub struct ReorderBuffer {
 
 impl ReorderBuffer {
     pub fn new(window: usize, timeout: Duration) -> Self {
+        let window = window.max(2);
+        let size = window.next_power_of_two().max(64);
         ReorderBuffer {
-            window: window.max(1),
+            window,
+            mask: size - 1,
             timeout,
             next: None,
-            buf: BTreeMap::new(),
+            slots: (0..size).map(|_| None).collect(),
+            buffered: 0,
             gap_since: None,
             delivered: 0,
             dropped_late: 0,
@@ -39,8 +48,13 @@ impl ReorderBuffer {
         }
     }
 
-    /// Push one packet; returns payloads that become deliverable, in order.
-    pub fn push(&mut self, seq: u16, payload: Arc<[u8]>) -> Vec<Arc<[u8]>> {
+    fn slot(&self, seq: u16) -> usize {
+        seq as usize & self.mask
+    }
+
+    /// Push one packet; deliverable payload bytes are appended to `out`
+    /// in sequence order.
+    pub fn push(&mut self, seq: u16, payload: &[u8], out: &mut Vec<u8>) {
         let next = match self.next {
             Some(n) => n,
             None => {
@@ -48,155 +62,159 @@ impl ReorderBuffer {
                 // delivered immediately (low startup latency).
                 self.next = Some(seq.wrapping_add(1));
                 self.delivered += 1;
-                return vec![payload];
+                out.extend_from_slice(payload);
+                return;
             }
         };
         let diff = seq_diff(seq, next);
         if diff < 0 {
             self.dropped_late += 1;
-            return Vec::new();
+            return;
         }
         if diff == 0 {
-            self.next = Some(next.wrapping_add(1));
-            self.delivered += 1;
-            let mut out = vec![payload];
-            out.extend(self.drain_contiguous());
-            return out;
+            self.deliver(seq, payload, out);
+            self.drain_contiguous(out);
+            return;
         }
         // diff > 0: out of order.
-        if self.buf.contains_key(&diff) {
-            self.dropped_dup += 1;
-            return Vec::new();
-        }
         if diff as usize >= self.window {
             // Too far ahead: the gap is not going to fill. Skip to the
-            // oldest buffered packet (or this one) and continue.
+            // oldest buffered packet (or resync to this one).
             // NOTE: must not recurse into push() here -- with an empty
             // buffer skip_gap() changes nothing and the same diff would
             // recurse until the stack overflows (seen in the field).
-            let mut out = self.skip_gap();
+            self.skip_gap(out);
             let next = self.next.unwrap();
             let diff = seq_diff(seq, next);
             if diff < 0 {
                 self.dropped_late += 1;
-                return out;
+                return;
             }
             if diff == 0 {
-                self.next = Some(next.wrapping_add(1));
-                self.delivered += 1;
-                out.push(payload);
-                out.extend(self.drain_contiguous());
-                return out;
+                self.deliver(seq, payload, out);
+                self.drain_contiguous(out);
+                return;
             }
             if diff as usize >= self.window {
                 // Buffer was empty (or still far behind): resync to
-                // this packet and deliver it immediately.
+                // this packet and deliver it immediately. Any parked
+                // packets are now behind us; drop them.
                 self.skipped_gap += diff as u64;
+                self.clear_slots();
                 self.next = Some(seq.wrapping_add(1));
                 self.delivered += 1;
                 self.gap_since = None;
-                out.push(payload);
-                return out;
+                out.extend_from_slice(payload);
+                return;
             }
-            if self.buf.contains_key(&diff) {
-                self.dropped_dup += 1;
-                return out;
-            }
-            if self.gap_since.is_none() {
-                self.gap_since = Some(Instant::now());
-            }
-            self.buf.insert(diff, payload);
-            return out;
+            // fall through to buffering below
+        }
+        let idx = self.slot(seq);
+        if self.slots[idx].is_some() {
+            self.dropped_dup += 1;
+            return;
         }
         if self.gap_since.is_none() {
             self.gap_since = Some(Instant::now());
         }
-        self.buf.insert(diff, payload);
-        Vec::new()
+        self.slots[idx] = Some(payload.into());
+        self.buffered += 1;
     }
 
-    fn drain_contiguous(&mut self) -> Vec<Arc<[u8]>> {
-        let mut out = Vec::new();
-        loop {
-            // Keys are distances from the *old* next; after advancing,
-            // re-key by checking for the packet that is now expected.
-            // We store absolute seq in a parallel way: distance 1 from old
-            // next == new next. So repeatedly take key==1, then shift keys.
-            match self.buf.remove(&1) {
+    fn deliver(&mut self, seq: u16, payload: &[u8], out: &mut Vec<u8>) {
+        debug_assert_eq!(self.next, Some(seq));
+        self.next = Some(seq.wrapping_add(1));
+        self.delivered += 1;
+        out.extend_from_slice(payload);
+    }
+
+    fn drain_contiguous(&mut self, out: &mut Vec<u8>) {
+        while self.buffered > 0 {
+            let next = self.next.unwrap();
+            let idx = self.slot(next);
+            match self.slots[idx].take() {
                 Some(p) => {
-                    self.next = Some(self.next.unwrap().wrapping_add(1));
+                    self.buffered -= 1;
+                    self.next = Some(next.wrapping_add(1));
                     self.delivered += 1;
-                    out.push(p);
-                    self.shift_keys();
+                    out.extend_from_slice(&p);
                 }
                 None => break,
             }
         }
-        if self.buf.is_empty() {
+        if self.buffered == 0 {
             self.gap_since = None;
         }
-        out
     }
 
-    fn shift_keys(&mut self) {
-        if self.buf.is_empty() {
+    fn clear_slots(&mut self) {
+        if self.buffered == 0 {
             return;
         }
-        let old = std::mem::take(&mut self.buf);
-        self.buf = old.into_iter().map(|(k, v)| (k - 1, v)).collect();
+        for s in self.slots.iter_mut() {
+            *s = None;
+        }
+        self.buffered = 0;
+    }
+
+    /// Oldest (lowest seq relative to next) buffered packet distance.
+    fn oldest_diff(&self) -> Option<i32> {
+        let next = self.next?;
+        let mut best: Option<i32> = None;
+        for (i, s) in self.slots.iter().enumerate() {
+            if s.is_none() {
+                continue;
+            }
+            // Reconstruct the seq in this slot: the unique value with
+            // this index within (next, next+window).
+            let base = next.wrapping_add(1);
+            let delta = (i as u16).wrapping_sub(base & self.mask as u16) & self.mask as u16;
+            let seq = base.wrapping_add(delta);
+            let diff = seq_diff(seq, next);
+            if diff > 0 && best.map(|b| diff < b).unwrap_or(true) {
+                best = Some(diff);
+            }
+        }
+        best
     }
 
     /// Give up on the current gap: jump `next` to the oldest buffered
     /// packet and drain everything contiguous from there.
-    pub fn skip_gap(&mut self) -> Vec<Arc<[u8]>> {
-        let Some((&first_diff, _)) = self.buf.iter().next() else {
+    pub fn skip_gap(&mut self, out: &mut Vec<u8>) {
+        let Some(first_diff) = self.oldest_diff() else {
             self.gap_since = None;
-            return Vec::new();
+            return;
         };
         self.skipped_gap += first_diff as u64;
         let next = self.next.unwrap();
         self.next = Some(next.wrapping_add(first_diff as u16));
-        // Re-key so the oldest packet is distance 0, then deliver it.
-        let old = std::mem::take(&mut self.buf);
-        self.buf = old.into_iter().map(|(k, v)| (k - first_diff, v)).collect();
-        let mut out = Vec::new();
-        if let Some(p) = self.buf.remove(&0) {
-            self.next = Some(self.next.unwrap().wrapping_add(1));
-            self.delivered += 1;
-            out.push(p);
-            self.shift_keys();
-            out.extend(self.drain_contiguous());
-        }
-        if self.buf.is_empty() {
+        self.drain_contiguous(out);
+        if self.buffered == 0 {
             self.gap_since = None;
         } else {
             self.gap_since = Some(Instant::now());
         }
-        out
     }
 
     /// Called periodically; skips the gap if it is older than the timeout.
-    pub fn poll_timeout(&mut self) -> Vec<Arc<[u8]>> {
+    pub fn poll_timeout(&mut self, out: &mut Vec<u8>) {
         if let Some(since) = self.gap_since {
             if since.elapsed() >= self.timeout {
-                return self.skip_gap();
+                self.skip_gap(out);
             }
         }
-        Vec::new()
     }
 
     /// Deliver everything buffered, in order, ignoring gaps (FCC handoff).
-    pub fn drain_all(&mut self) -> Vec<Arc<[u8]>> {
-        let mut out = Vec::new();
-        while !self.buf.is_empty() {
-            out.extend(self.skip_gap());
+    pub fn drain_all(&mut self, out: &mut Vec<u8>) {
+        while self.buffered > 0 {
+            self.skip_gap(out);
         }
         self.gap_since = None;
-        out
     }
 
     pub fn buffered(&self) -> usize {
-        self.buf.len()
+        self.buffered
     }
 }
 
@@ -204,81 +222,84 @@ impl ReorderBuffer {
 mod tests {
     use super::*;
 
-    fn p(b: u8) -> Arc<[u8]> {
-        Arc::from(vec![b].into_boxed_slice())
-    }
-    fn bytes(v: Vec<Arc<[u8]>>) -> Vec<u8> {
-        v.iter().map(|x| x[0]).collect()
+    fn run(r: &mut ReorderBuffer, seq: u16, b: u8) -> Vec<u8> {
+        let mut out = Vec::new();
+        r.push(seq, &[b], &mut out);
+        out
     }
 
     #[test]
     fn in_order() {
         let mut r = ReorderBuffer::new(64, Duration::from_millis(200));
-        assert_eq!(bytes(r.push(10, p(10))), vec![10]);
-        assert_eq!(bytes(r.push(11, p(11))), vec![11]);
-        assert_eq!(bytes(r.push(12, p(12))), vec![12]);
+        assert_eq!(run(&mut r, 10, 10), vec![10]);
+        assert_eq!(run(&mut r, 11, 11), vec![11]);
+        assert_eq!(run(&mut r, 12, 12), vec![12]);
     }
 
     #[test]
     fn reorders_small_window() {
         let mut r = ReorderBuffer::new(64, Duration::from_millis(200));
-        assert_eq!(bytes(r.push(10, p(10))), vec![10]);
-        assert!(r.push(12, p(12)).is_empty());
-        assert!(r.push(13, p(13)).is_empty());
-        assert_eq!(bytes(r.push(11, p(11))), vec![11, 12, 13]);
+        assert_eq!(run(&mut r, 10, 10), vec![10]);
+        assert!(run(&mut r, 12, 12).is_empty());
+        assert!(run(&mut r, 13, 13).is_empty());
+        assert_eq!(run(&mut r, 11, 11), vec![11, 12, 13]);
     }
 
     #[test]
     fn drops_late_and_dup() {
         let mut r = ReorderBuffer::new(64, Duration::from_millis(200));
-        r.push(10, p(10));
-        r.push(11, p(11));
-        assert!(r.push(10, p(10)).is_empty()); // late
+        run(&mut r, 10, 10);
+        run(&mut r, 11, 11);
+        assert!(run(&mut r, 10, 10).is_empty()); // late
         assert_eq!(r.dropped_late, 1);
-        assert!(r.push(13, p(13)).is_empty());
-        assert!(r.push(13, p(13)).is_empty()); // dup in buffer
+        assert!(run(&mut r, 13, 13).is_empty());
+        assert!(run(&mut r, 13, 13).is_empty()); // dup in buffer
         assert_eq!(r.dropped_dup, 1);
-        assert_eq!(bytes(r.push(12, p(12))), vec![12, 13]);
+        assert_eq!(run(&mut r, 12, 12), vec![12, 13]);
     }
 
     #[test]
     fn gap_timeout_skips() {
         let mut r = ReorderBuffer::new(64, Duration::from_millis(0));
-        r.push(10, p(10));
-        assert!(r.push(12, p(12)).is_empty());
-        assert_eq!(bytes(r.poll_timeout()), vec![12]);
+        run(&mut r, 10, 10);
+        assert!(run(&mut r, 12, 12).is_empty());
+        let mut out = Vec::new();
+        r.poll_timeout(&mut out);
+        assert_eq!(out, vec![12]);
         assert_eq!(r.skipped_gap, 1);
         // Stream continues after the skipped gap.
-        assert_eq!(bytes(r.push(13, p(13))), vec![13]);
+        assert_eq!(run(&mut r, 13, 13), vec![13]);
     }
 
     #[test]
     fn window_overflow_skips() {
         let mut r = ReorderBuffer::new(4, Duration::from_secs(60));
-        r.push(10, p(10));
-        assert!(r.push(12, p(12)).is_empty());
-        // 16 is >= window(4) ahead of next=11 -> skip gap, deliver 12, then 16 buffered? 
+        run(&mut r, 10, 10);
+        assert!(run(&mut r, 12, 12).is_empty());
+        // 16 is >= window(4) ahead of next=11 -> skip gap, deliver 12, then 16 buffered?
         // diff after skip: next=13, 16 is 3 ahead, within window.
-        assert_eq!(bytes(r.push(16, p(16))), vec![12]);
+        assert_eq!(run(&mut r, 16, 16), vec![12]);
         assert_eq!(r.buffered(), 1);
     }
 
     #[test]
     fn wrap_around() {
         let mut r = ReorderBuffer::new(64, Duration::from_millis(200));
-        assert_eq!(bytes(r.push(65534, p(1))), vec![1]);
-        assert!(r.push(0, p(3)).is_empty());
-        assert_eq!(bytes(r.push(65535, p(2))), vec![2, 3]);
-        assert_eq!(bytes(r.push(1, p(4))), vec![4]);
+        assert_eq!(run(&mut r, 65534, 1), vec![1]);
+        assert!(run(&mut r, 0, 3).is_empty());
+        assert_eq!(run(&mut r, 65535, 2), vec![2, 3]);
+        assert_eq!(run(&mut r, 1, 4), vec![4]);
     }
 
     #[test]
     fn drain_all_for_handoff() {
         let mut r = ReorderBuffer::new(64, Duration::from_secs(60));
-        r.push(10, p(10));
-        r.push(12, p(12));
-        r.push(14, p(14));
-        assert_eq!(bytes(r.drain_all()), vec![12, 14]);
+        run(&mut r, 10, 10);
+        run(&mut r, 12, 12);
+        run(&mut r, 14, 14);
+        let mut out = Vec::new();
+        r.drain_all(&mut out);
+        assert_eq!(out, vec![12, 14]);
     }
 
     #[test]
@@ -286,8 +307,29 @@ mod tests {
         // Regression: diff >= window with an empty buffer used to
         // recurse into push() forever (stack overflow in the field).
         let mut r = ReorderBuffer::new(64, Duration::from_millis(200));
-        assert_eq!(bytes(r.push(10, p(10))), vec![10]);
-        assert_eq!(bytes(r.push(500, p(1))), vec![1]);
-        assert_eq!(bytes(r.push(501, p(2))), vec![2]);
+        assert_eq!(run(&mut r, 10, 10), vec![10]);
+        assert_eq!(run(&mut r, 500, 1), vec![1]);
+        assert_eq!(run(&mut r, 501, 2), vec![2]);
+    }
+
+    #[test]
+    fn far_jump_with_buffered_packets_resyncs() {
+        let mut r = ReorderBuffer::new(64, Duration::from_millis(200));
+        assert_eq!(run(&mut r, 10, 10), vec![10]);
+        assert!(run(&mut r, 12, 12).is_empty());
+        // 500 is far beyond the window even after skipping to 12.
+        assert_eq!(run(&mut r, 500, 1), vec![12, 1]);
+        assert_eq!(r.buffered(), 0);
+        assert_eq!(run(&mut r, 501, 2), vec![2]);
+    }
+
+    #[test]
+    fn payload_bytes_preserved() {
+        let mut r = ReorderBuffer::new(64, Duration::from_millis(200));
+        let mut out = Vec::new();
+        r.push(10, &[1, 2, 3], &mut out);
+        r.push(12, &[7, 8], &mut out);
+        r.push(11, &[4, 5, 6], &mut out);
+        assert_eq!(out, vec![1, 2, 3, 4, 5, 6, 7, 8]);
     }
 }

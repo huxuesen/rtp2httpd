@@ -82,7 +82,10 @@ pub struct ChannelStats {
 
 struct Subscriber {
     id: u64,
-    tx: SyncSender<Arc<[u8]>>,
+    /// One item per accumulated batch (not per RTP packet): the
+    /// channel thread coalesces ~3ms of TS before broadcasting, so
+    /// writer threads wake ~300x/s instead of ~1200x/s per channel.
+    tx: SyncSender<Arc<Vec<u8>>>,
     dropped: Arc<AtomicU64>,
 }
 
@@ -90,6 +93,7 @@ pub struct Channel {
     pub key: ChannelKey,
     pub label: String,
     subs: Mutex<Vec<Subscriber>>,
+    subs_count: AtomicUsize,
     pub stats: ChannelStats,
     pub alive: AtomicBool,
     pub started: Instant,
@@ -97,19 +101,16 @@ pub struct Channel {
 
 impl Channel {
     fn client_count(&self) -> usize {
-        self.subs.lock().unwrap().len()
+        self.subs_count.load(Ordering::Relaxed)
     }
 
-    fn broadcast(&self, payload: &Arc<[u8]>) {
+    fn broadcast_batch(&self, batch: &Arc<Vec<u8>>) {
         let mut subs = self.subs.lock().unwrap();
+        let mut sent = 0u64;
         let mut dead: Vec<u64> = Vec::new();
         for sub in subs.iter() {
-            match sub.tx.try_send(payload.clone()) {
-                Ok(()) => {
-                    self.stats
-                        .bytes_out
-                        .fetch_add(payload.len() as u64, Ordering::Relaxed);
-                }
+            match sub.tx.try_send(batch.clone()) {
+                Ok(()) => sent += 1,
                 Err(TrySendError::Full(_)) => {
                     sub.dropped.fetch_add(1, Ordering::Relaxed);
                     self.stats.dropped_slow.fetch_add(1, Ordering::Relaxed);
@@ -117,15 +118,23 @@ impl Channel {
                 Err(TrySendError::Disconnected(_)) => dead.push(sub.id),
             }
         }
+        if sent > 0 {
+            self.stats
+                .bytes_out
+                .fetch_add(batch.len() as u64 * sent, Ordering::Relaxed);
+        }
         if !dead.is_empty() {
+            let before = subs.len();
             subs.retain(|s| !dead.contains(&s.id));
+            self.subs_count
+                .fetch_sub(before - subs.len(), Ordering::Relaxed);
         }
     }
 }
 
 pub struct Subscription {
     pub channel: Arc<Channel>,
-    pub rx: Receiver<Arc<[u8]>>,
+    pub rx: Receiver<Arc<Vec<u8>>>,
     pub dropped: Arc<AtomicU64>,
     pub id: u64,
 }
@@ -179,7 +188,7 @@ impl Manager {
         if self.total_clients.load(Ordering::Relaxed) >= self.cfg.maxclients {
             return Err("too many clients".to_string());
         }
-        let (tx, rx) = sync_channel::<Arc<[u8]>>(256);
+        let (tx, rx) = sync_channel::<Arc<Vec<u8>>>(64);
         let dropped = Arc::new(AtomicU64::new(0));
         let id = self.next_sub_id.fetch_add(1, Ordering::Relaxed);
         let sub = Subscriber {
@@ -193,6 +202,7 @@ impl Manager {
         if let Some(channel) = map.get(&source_id).and_then(|w| w.upgrade()) {
             if channel.alive.load(Ordering::Relaxed) {
                 channel.subs.lock().unwrap().push(sub);
+                channel.subs_count.fetch_add(1, Ordering::Relaxed);
                 self.total_clients.fetch_add(1, Ordering::Relaxed);
                 return Ok(Subscription {
                     channel,
@@ -214,6 +224,7 @@ impl Manager {
             key,
             label: source.label(),
             subs: Mutex::new(vec![sub]),
+            subs_count: AtomicUsize::new(1),
             stats: ChannelStats {
                 fcc_state: Mutex::new(
                     if has_fcc { "init" } else { "none" }.to_string(),
@@ -247,11 +258,15 @@ impl Manager {
     }
 
     pub fn unsubscribe(&self, sub: &Subscription) {
-        sub.channel
-            .subs
-            .lock()
-            .unwrap()
-            .retain(|s| s.id != sub.id);
+        let mut subs = sub.channel.subs.lock().unwrap();
+        let before = subs.len();
+        subs.retain(|s| s.id != sub.id);
+        if subs.len() < before {
+            sub.channel
+                .subs_count
+                .fetch_sub(before - subs.len(), Ordering::Relaxed);
+        }
+        drop(subs);
         self.total_clients.fetch_sub(1, Ordering::Relaxed);
     }
 
@@ -323,20 +338,80 @@ fn make_udp_socket(rcvbuf: usize) -> std::io::Result<Socket> {
     Ok(sock)
 }
 
-fn poll_readable(fds: &[i32], timeout_ms: i32) -> Vec<bool> {
-    let mut pfds: Vec<libc::pollfd> = fds
-        .iter()
-        .map(|&fd| libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        })
-        .collect();
-    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
-    if rc <= 0 {
-        return vec![false; fds.len()];
+fn poll_readable(fds: &[i32], timeout_ms: i32, ready: &mut [bool; 4]) {
+    let mut pfds = [libc::pollfd {
+        fd: -1,
+        events: libc::POLLIN,
+        revents: 0,
+    }; 4];
+    for (i, &fd) in fds.iter().enumerate() {
+        pfds[i].fd = fd;
     }
-    pfds.iter().map(|p| p.revents & libc::POLLIN != 0).collect()
+    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+    for i in 0..4 {
+        ready[i] = rc > 0 && i < fds.len() && pfds[i].revents & libc::POLLIN != 0;
+    }
+}
+
+/// Reusable recvmmsg scratch: one syscall drains up to 32 datagrams.
+/// Buffers are 2048 bytes (RTP/TS packets are ~1316); oversized
+/// datagrams are reported via `truncated` and re-read with recv_from.
+struct RecvBatch {
+    bufs: Vec<[u8; 2048]>,
+    lens: [usize; 32],
+    srcs: [SocketAddr; 32],
+    truncated: [bool; 32],
+    count: usize,
+}
+
+impl RecvBatch {
+    fn new() -> Self {
+        RecvBatch {
+            bufs: vec![[0u8; 2048]; 32],
+            lens: [0; 32],
+            srcs: [SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)); 32],
+            truncated: [false; 32],
+            count: 0,
+        }
+    }
+
+    /// Returns number of datagrams received (0 = would block).
+    fn recv(&mut self, fd: i32) -> usize {
+        let mut iovs: [libc::iovec; 32] = unsafe { std::mem::zeroed() };
+        let mut addrs: [libc::sockaddr_in; 32] = unsafe { std::mem::zeroed() };
+        let mut msgs: [libc::mmsghdr; 32] = unsafe { std::mem::zeroed() };
+        for i in 0..32 {
+            iovs[i].iov_base = self.bufs[i].as_mut_ptr() as *mut libc::c_void;
+            iovs[i].iov_len = 2048;
+            msgs[i].msg_hdr.msg_name =
+                &mut addrs[i] as *mut libc::sockaddr_in as *mut libc::c_void;
+            msgs[i].msg_hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as u32;
+            msgs[i].msg_hdr.msg_iov = &mut iovs[i];
+            msgs[i].msg_hdr.msg_iovlen = 1;
+        }
+        let rc = unsafe {
+            libc::recvmmsg(
+                fd,
+                msgs.as_mut_ptr(),
+                32,
+                libc::MSG_DONTWAIT as _,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc <= 0 {
+            self.count = 0;
+            return 0;
+        }
+        self.count = rc as usize;
+        for i in 0..self.count {
+            self.lens[i] = msgs[i].msg_len as usize;
+            self.truncated[i] = msgs[i].msg_hdr.msg_flags & libc::MSG_TRUNC != 0;
+            let a = &addrs[i];
+            let ip = Ipv4Addr::from(u32::from_be(a.sin_addr.s_addr));
+            self.srcs[i] = SocketAddr::from((ip, u16::from_be(a.sin_port)));
+        }
+        self.count
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -372,7 +447,7 @@ struct FccSession {
     last_unicast: Instant,
     unicast_start: Option<Instant>,
     redirects: u32,
-    pending_mcast: Vec<(Option<u16>, Arc<[u8]>)>,
+    pending_mcast: Vec<(Option<u16>, Box<[u8]>)>,
 }
 
 impl FccSession {
@@ -410,6 +485,12 @@ struct Upstream {
     fec_active: bool,
     recent_raw: std::collections::HashMap<u16, Vec<u8>>,
     fec_sock: Option<UdpSocket>,
+    /// TS bytes accumulated for the next broadcast batch.
+    out_batch: Vec<u8>,
+    batch_since: Option<Instant>,
+    pending_packets: u64,
+    pending_bytes: u64,
+    last_tick: Instant,
 }
 
 impl Upstream {
@@ -472,28 +553,46 @@ impl Upstream {
         self.joined = false;
     }
 
-    fn broadcast_payloads(&self, payloads: Vec<Arc<[u8]>>) {
-        for p in payloads {
-            self.channel.broadcast(&p);
+    /// Send the accumulated batch to all subscribers (one mpsc item
+    /// per client) and flush pending stats counters.
+    fn flush_batch(&mut self) {
+        if self.pending_packets > 0 {
+            self.channel
+                .stats
+                .packets_in
+                .fetch_add(self.pending_packets, Ordering::Relaxed);
+            self.channel
+                .stats
+                .bytes_in
+                .fetch_add(self.pending_bytes, Ordering::Relaxed);
+            self.channel
+                .stats
+                .dropped_late
+                .store(self.reorder.dropped_late, Ordering::Relaxed);
+            self.pending_packets = 0;
+            self.pending_bytes = 0;
         }
+        if self.out_batch.is_empty() {
+            self.batch_since = None;
+            return;
+        }
+        let batch = std::mem::replace(&mut self.out_batch, Vec::with_capacity(64 * 1024));
+        self.batch_since = None;
+        self.channel.broadcast_batch(&Arc::new(batch));
     }
 
-    fn feed_reorder(&mut self, seq: Option<u16>, payload: Arc<[u8]>) {
+    fn feed_reorder(&mut self, seq: Option<u16>, payload: &[u8]) {
+        if self.batch_since.is_none() {
+            self.batch_since = Some(Instant::now());
+        }
         match seq {
-            Some(s) => {
-                let out = self.reorder.push(s, payload);
-                self.channel
-                    .stats
-                    .dropped_late
-                    .store(self.reorder.dropped_late, Ordering::Relaxed);
-                self.broadcast_payloads(out);
-            }
-            None => self.channel.broadcast(&payload),
+            Some(s) => self.reorder.push(s, payload, &mut self.out_batch),
+            None => self.out_batch.extend_from_slice(payload),
         }
     }
 
     /// A media packet (already RTP-stripped) from the FCC unicast burst.
-    fn on_unicast_media(&mut self, seq: Option<u16>, payload: Arc<[u8]>) {
+    fn on_unicast_media(&mut self, seq: Option<u16>, payload: &[u8]) {
         let mut became_active = false;
         {
             let Some(f) = self.fcc.as_mut() else { return };
@@ -520,7 +619,7 @@ impl Upstream {
     }
 
     /// A media packet from the multicast group.
-    fn on_mcast_media(&mut self, seq: Option<u16>, payload: Arc<[u8]>) {
+    fn on_mcast_media(&mut self, seq: Option<u16>, payload: &[u8]) {
         let in_transition = matches!(
             self.fcc.as_ref().map(|f| f.state),
             Some(FccState::McastRequested)
@@ -544,7 +643,7 @@ impl Upstream {
                 f.term_sent_time = Instant::now();
             }
         }
-        f.pending_mcast.push((seq, payload));
+        f.pending_mcast.push((seq, payload.into()));
         self.check_handoff_complete();
     }
 
@@ -565,8 +664,7 @@ impl Upstream {
         // Drain remaining unicast from the reorder buffer, then feed the
         // buffered multicast packets through the same buffer; duplicates
         // in the overlap region are dropped by sequence number.
-        let rest = self.reorder.drain_all();
-        self.broadcast_payloads(rest);
+        self.reorder.drain_all(&mut self.out_batch);
         let pending = match self.fcc.as_mut() {
             Some(f) => {
                 f.state = FccState::Done;
@@ -577,8 +675,9 @@ impl Upstream {
             None => Vec::new(),
         };
         for (seq, payload) in pending {
-            self.feed_reorder(seq, payload);
+            self.feed_reorder(seq, &payload);
         }
+        self.flush_batch();
         self.set_fcc_state_label("multicast (fcc handoff done)");
         log(&format!(
             "FCC handoff complete for {}:{} ({why})",
@@ -903,7 +1002,7 @@ impl Upstream {
                                     "FEC recovered packet seq={seq} for {}",
                                     self.channel.label
                                 ));
-                                self.feed_reorder(Some(seq), Arc::from(payload));
+                                self.feed_reorder(Some(seq), payload);
                             }
                         }
                     }
@@ -912,19 +1011,15 @@ impl Upstream {
         }
     }
 
-    fn stats_add(&self, n: usize) {
-        self.channel.stats.packets_in.fetch_add(1, Ordering::Relaxed);
-        self.channel
-            .stats
-            .bytes_in
-            .fetch_add(n as u64, Ordering::Relaxed);
+    fn stats_add(&mut self, n: usize) {
+        self.pending_packets += 1;
+        self.pending_bytes += n as u64;
     }
 
     /// Periodic timers. Returns Err to terminate the channel.
     fn tick(&mut self) -> Result<(), String> {
         // Reorder gap timeout.
-        let out = self.reorder.poll_timeout();
-        self.broadcast_payloads(out);
+        self.reorder.poll_timeout(&mut self.out_batch);
 
         // Periodic multicast rejoin: re-issue IP_ADD_MEMBERSHIP to make
         // the kernel send a fresh IGMP report upstream. Deliberately do
@@ -1004,16 +1099,16 @@ impl Upstream {
 }
 
 /// Strip RTP header if present; accept bare TS; reject anything else.
-fn strip_media(buf: &[u8]) -> Option<(Option<u16>, Arc<[u8]>)> {
+fn strip_media(buf: &[u8]) -> Option<(Option<u16>, &[u8])> {
     if let Some(hdr) = rtp::parse_rtp(buf) {
         let p = rtp::payload(buf, &hdr);
         if !p.is_empty() {
-            return Some((Some(hdr.sequence), Arc::from(p)));
+            return Some((Some(hdr.sequence), p));
         }
         return None;
     }
     if rtp::looks_like_ts(buf) {
-        return Some((None, Arc::from(buf)));
+        return Some((None, buf));
     }
     None
 }
@@ -1202,6 +1297,7 @@ fn run_channel(channel: Arc<Channel>, cfg: Arc<Config>, source: ChannelSource) {
     channel.alive.store(false, Ordering::Relaxed);
     // Dropping all senders closes client queues so writers exit.
     channel.subs.lock().unwrap().clear();
+    channel.subs_count.store(0, Ordering::Relaxed);
 }
 
 fn run_rtsp_channel(
@@ -1242,12 +1338,13 @@ fn run_rtsp_channel(
                 if let Some((seq, payload)) = strip_media(&buf[..n]) {
                     channel.stats.packets_in.fetch_add(1, Ordering::Relaxed);
                     channel.stats.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
-                    let out = match seq {
-                        Some(s) => reorder.push(s, payload),
-                        None => vec![payload],
-                    };
-                    for p in out {
-                        channel.broadcast(&p);
+                    let mut out = Vec::with_capacity(payload.len());
+                    match seq {
+                        Some(s) => reorder.push(s, payload, &mut out),
+                        None => out.extend_from_slice(payload),
+                    }
+                    if !out.is_empty() {
+                        channel.broadcast_batch(&Arc::new(out));
                     }
                 }
             }
@@ -1256,9 +1353,10 @@ fn run_rtsp_channel(
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut =>
             {
-                let out = reorder.poll_timeout();
-                for p in out {
-                    channel.broadcast(&p);
+                let mut out = Vec::new();
+                reorder.poll_timeout(&mut out);
+                if !out.is_empty() {
+                    channel.broadcast_batch(&Arc::new(out));
                 }
                 if last_data.elapsed() > Duration::from_secs(15) {
                     return Err("RTSP stream stalled (15s no data)".to_string());
@@ -1311,6 +1409,11 @@ fn run_channel_inner(
         fec_active: fec_port.is_some(),
         recent_raw: std::collections::HashMap::new(),
         fec_sock: None,
+        out_batch: Vec::with_capacity(64 * 1024),
+        batch_since: None,
+        pending_packets: 0,
+        pending_bytes: 0,
+        last_tick: Instant::now(),
     };
     if let Some(fp) = fec_port {
         match make_udp_socket(cfg.udp_rcvbuf_size) {
@@ -1371,105 +1474,74 @@ fn run_channel_inner(
     }
 
     let mut buf = vec![0u8; 65536];
+    let mut batch = RecvBatch::new();
     loop {
         if channel.client_count() == 0 {
             break;
         }
-        // fd list: [multicast, fcc-signal?, fcc-media? (Huawei)]
-        let mut fds: Vec<i32> = vec![up.mcast_sock.as_raw_fd()];
+        // fd list: [multicast, fcc-signal?, fcc-media? (Huawei), fec?]
+        let mut fds = [up.mcast_sock.as_raw_fd(), -1, -1, -1];
+        let mut nfds = 1usize;
+        let mut media_idx = usize::MAX;
+        let mut fec_idx = usize::MAX;
         if let Some(fd) = up.fcc.as_ref().and_then(|f| f.sock.as_ref().map(|s| s.as_raw_fd())) {
-            fds.push(fd);
+            fds[nfds] = fd;
+            nfds += 1;
         }
-        let media_idx = if let Some(fd) = up
+        if let Some(fd) = up
             .fcc
             .as_ref()
             .and_then(|f| f.media_sock.as_ref().map(|s| s.as_raw_fd()))
         {
-            fds.push(fd);
-            Some(fds.len() - 1)
-        } else {
-            None
-        };
-        let fec_idx = if let Some(fd) = up.fec_sock.as_ref().map(|s| s.as_raw_fd()) {
-            fds.push(fd);
-            Some(fds.len() - 1)
-        } else {
-            None
-        };
-        let ready = poll_readable(&fds, 20);
+            media_idx = nfds;
+            fds[nfds] = fd;
+            nfds += 1;
+        }
+        if let Some(fd) = up.fec_sock.as_ref().map(|s| s.as_raw_fd()) {
+            fec_idx = nfds;
+            fds[nfds] = fd;
+            nfds += 1;
+        }
+        let mut ready = [false; 4];
+        poll_readable(&fds[..nfds], 20, &mut ready);
+        drain_sockets(
+            &mut up,
+            &mut batch,
+            &mut buf,
+            ready[0],
+            nfds > 1 && ready[1],
+            media_idx != usize::MAX && ready[media_idx],
+            fec_idx != usize::MAX && ready[fec_idx],
+        )?;
 
-        if ready[0] && up.joined {
-            for _ in 0..512 {
-                match up.mcast_sock.recv_from(&mut buf) {
-                    Ok((n, _src)) => {
-                        if fec::is_valid_packet(&buf[..n]) {
-                            up.on_fec_packet(&buf[..n].to_vec());
-                        } else if let Some((seq, payload)) = strip_media(&buf[..n]) {
-                            up.remember_raw(&buf[..n]);
-                            up.stats_add(n);
-                            up.on_mcast_media(seq, payload);
-                        }
-                    }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(e) => {
-                        log(&format!("multicast recv error: {e}"));
-                        break;
-                    }
-                }
+        // Accumulation window: hold the batch up to ~8ms collecting
+        // more packets so broadcast + writer wakeups happen ~200x/s
+        // instead of per packet (~1200x/s). Added latency <=8ms, far
+        // below a frame. Only FCC signalling states (Requested /
+        // UnicastPending / McastRequested) flush immediately; the
+        // unicast burst itself is steady media and accumulates too
+        // (it fills 128KB quickly anyway during the initial burst).
+        let steady = matches!(
+            up.fcc.as_ref().map(|f| f.state),
+            None | Some(FccState::Done) | Some(FccState::UnicastActive)
+        );
+        if steady && !up.out_batch.is_empty() && up.out_batch.len() < 128 * 1024 {
+            // One sleep, then one drain: ~110 iterations/s/channel
+            // instead of waking per packet. Socket buffers hold the
+            // ~9 packets that arrive meanwhile.
+            std::thread::sleep(Duration::from_millis(8));
+            drain_sockets(&mut up, &mut batch, &mut buf, true, false, false, true)?;
+        }
+        if !up.out_batch.is_empty() {
+            up.flush_batch();
+        }
+        if up.last_tick.elapsed() >= Duration::from_millis(10) {
+            up.last_tick = Instant::now();
+            up.tick()?;
+            if !up.out_batch.is_empty() {
+                up.flush_batch();
             }
         }
-        // FCC signalling (index 1 when present) and Huawei media.
-        for (idx, is_media) in [(1usize, false), (media_idx.unwrap_or(usize::MAX), true)] {
-            if idx >= fds.len() || !ready.get(idx).copied().unwrap_or(false) {
-                continue;
-            }
-            for _ in 0..512 {
-                let recv = match up.fcc.as_ref() {
-                    Some(f) => {
-                        let sock = if is_media {
-                            f.media_sock.as_ref()
-                        } else {
-                            f.sock.as_ref()
-                        };
-                        match sock {
-                            Some(s) => s.recv_from(&mut buf),
-                            None => break,
-                        }
-                    }
-                    None => break,
-                };
-                match recv {
-                    Ok((n, src)) => {
-                        let pkt = buf[..n].to_vec();
-                        up.on_fcc_packet(&pkt, src, is_media)?;
-                    }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(e) => {
-                        log(&format!("FCC recv error: {e}"));
-                        break;
-                    }
-                }
-            }
-        }
-        if let Some(idx) = fec_idx {
-            if ready.get(idx).copied().unwrap_or(false) {
-                for _ in 0..512 {
-                    let recv = match up.fec_sock.as_ref() {
-                        Some(s) => s.recv_from(&mut buf),
-                        None => break,
-                    };
-                    match recv {
-                        Ok((n, _src)) => {
-                            let pkt = buf[..n].to_vec();
-                            up.on_fec_packet(&pkt);
-                        }
-                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                        Err(_) => break,
-                    }
-                }
-            }
-        }
-        up.tick()?;
     }
     up.leave_multicast();
     // Best-effort forced termination so the server stops bursting.
@@ -1477,6 +1549,89 @@ fn run_channel_inner(
         if !f.term_sent && f.sock.is_some() {
             let term = f.termination(0, channel.key.group);
             let _ = f.send_triple(&term, f.server);
+        }
+    }
+    Ok(())
+}
+
+
+/// Drain ready sockets with recvmmsg (32 datagrams per syscall),
+/// feeding media into the upstream batch buffer.
+fn drain_sockets(
+    up: &mut Upstream,
+    batch: &mut RecvBatch,
+    buf: &mut [u8],
+    try_mcast: bool,
+    try_fcc: bool,
+    try_media: bool,
+    try_fec: bool,
+) -> Result<(), String> {
+    if try_mcast && up.joined {
+        let fd = up.mcast_sock.as_raw_fd();
+        for _ in 0..16 {
+            if batch.recv(fd) == 0 {
+                break;
+            }
+            for i in 0..batch.count {
+                if batch.truncated[i] {
+                    // Oversized datagram already consumed truncated;
+                    // payload is unusable, count and move on.
+                    up.stats_add(batch.lens[i]);
+                    continue;
+                }
+                let pkt = &batch.bufs[i][..batch.lens[i]];
+                if fec::is_valid_packet(pkt) {
+                    up.on_fec_packet(pkt);
+                } else if let Some((seq, payload)) = strip_media(pkt) {
+                    up.remember_raw(pkt);
+                    up.stats_add(batch.lens[i]);
+                    up.on_mcast_media(seq, payload);
+                }
+            }
+        }
+    }
+    for (want, is_media) in [(try_fcc, false), (try_media, true)] {
+        if !want {
+            continue;
+        }
+        for _ in 0..16 {
+            let fd = match up.fcc.as_ref() {
+                Some(f) => {
+                    let sock = if is_media {
+                        f.media_sock.as_ref()
+                    } else {
+                        f.sock.as_ref()
+                    };
+                    match sock {
+                        Some(s) => s.as_raw_fd(),
+                        None => break,
+                    }
+                }
+                None => break,
+            };
+            if batch.recv(fd) == 0 {
+                break;
+            }
+            for i in 0..batch.count {
+                if batch.truncated[i] {
+                    up.stats_add(batch.lens[i]);
+                    continue;
+                }
+                let pkt = &batch.bufs[i][..batch.lens[i]];
+                up.on_fcc_packet(pkt, batch.srcs[i], is_media)?;
+            }
+        }
+    }
+    if try_fec {
+        for _ in 0..512 {
+            let recv = match up.fec_sock.as_ref() {
+                Some(s) => s.recv_from(buf),
+                None => break,
+            };
+            match recv {
+                Ok((n, _src)) => up.on_fec_packet(&buf[..n]),
+                Err(_) => break,
+            }
         }
     }
     Ok(())

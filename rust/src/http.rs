@@ -639,6 +639,54 @@ fn stream_source(
     server.manager.unsubscribe(&sub);
 }
 
+
+/// writev() all batches, handling partial writes.
+fn writev_all(
+    stream: &TcpStream,
+    batches: &[std::sync::Arc<Vec<u8>>],
+) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let mut iovs = [libc::iovec {
+        iov_base: std::ptr::null_mut(),
+        iov_len: 0,
+    }; 16];
+    for (i, b) in batches.iter().enumerate() {
+        iovs[i].iov_base = b.as_ptr() as *mut libc::c_void;
+        iovs[i].iov_len = b.len();
+    }
+    let iovs = &mut iovs[..batches.len()];
+    let mut idx = 0usize;
+    while idx < iovs.len() {
+        let rc = unsafe {
+            libc::writev(
+                stream.as_raw_fd(),
+                iovs[idx..].as_ptr(),
+                (iovs.len() - idx) as i32,
+            )
+        };
+        if rc < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        let mut n = rc as usize;
+        while n > 0 && idx < iovs.len() {
+            if n >= iovs[idx].iov_len {
+                n -= iovs[idx].iov_len;
+                idx += 1;
+            } else {
+                iovs[idx].iov_base =
+                    unsafe { (iovs[idx].iov_base as *mut u8).add(n) } as *mut libc::c_void;
+                iovs[idx].iov_len -= n;
+                n = 0;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn serve_ts(stream: &mut TcpStream, server: &Server, sub: &Subscription, peer: &str, label: &str) {
     let cfg = &server.cfg;
     // Lazy headers: 200 only once first media arrives; 503 if the
@@ -663,27 +711,26 @@ fn serve_ts(stream: &mut TcpStream, server: &Server, sub: &Subscription, peer: &
         return;
     }
     let mut sent: u64 = first.len() as u64;
-    // Coalesce queued payloads into fewer, larger writes: thumbnail
-    // probing opens many channels at once, syscall count matters.
-    let mut batch: Vec<u8> = Vec::with_capacity(256 * 1024);
+    // The channel thread already coalesces ~3-6ms of TS per batch;
+    // here we just drain whatever else is queued and writev it in
+    // one syscall, no extra copying or timer wakeups.
+    let mut batches: Vec<std::sync::Arc<Vec<u8>>> = Vec::with_capacity(16);
     loop {
         match sub.rx.recv_timeout(Duration::from_secs(1)) {
             Ok(payload) => {
-                batch.clear();
-                batch.extend_from_slice(&payload);
-                // Briefly accumulate (<=3ms) so a ~840pps channel turns
-                // into ~30 large writes/s instead of one write per RTP
-                // packet; negligible latency, much less CPU on the box.
-                while batch.len() < 128 * 1024 {
-                    match sub.rx.recv_timeout(Duration::from_millis(3)) {
-                        Ok(p) => batch.extend_from_slice(&p),
+                batches.clear();
+                batches.push(payload);
+                while batches.len() < 16 {
+                    match sub.rx.try_recv() {
+                        Ok(p) => batches.push(p),
                         Err(_) => break,
                     }
                 }
-                if stream.write_all(&batch).is_err() {
+                let n: u64 = batches.iter().map(|b| b.len() as u64).sum();
+                if writev_all(stream, &batches).is_err() {
                     break;
                 }
-                sent += batch.len() as u64;
+                sent += n;
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if !sub.channel.alive.load(Ordering::Relaxed) {
