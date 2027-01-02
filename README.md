@@ -1,140 +1,118 @@
-# rtp2httpd-rs（全 Rust 版）
+# <img src="./web-ui/public/assets/icon-192.png" width="24" height="24"> rtp2httpd - IPTV 流媒体转发服务器
 
-`rtp2httpd` 的 Rust 重写，位于 `rust-mvp` 分支的 `rust/` 目录，
-与 C 源码（`src/`）并存对照，互不影响。许可证 GPL-2.0，与上游一致。
+[>> 访问官方文档网站 <<](https://rtp2httpd.com)
 
-定位：功能对等替代 C 版日常使用。依赖只有 `socket2` + `libc`，
-无 async 运行时：每频道一线程（拥有 UDP socket、重排缓冲、FCC
-状态机），每 HTTP 客户端一线程（有界队列，慢客户端丢包计数、
-不拖垮他人；写出合并批量发送，缩略图并行探测不互相拖慢）。
+[>> English Documentation <<](https://rtp2httpd.com/en/)
 
-## 已实现
+rtp2httpd 是一个 IPTV 转发服务器，支持将组播 RTP/UDP、RTSP 转换为 HTTP 流，或将 HLS 流从内网代理到外网。
 
-### 核心转发
-- `GET /rtp/<组播IP>:<端口>[?fcc=<IP>:<端口>][&fcc-type=huawei][&fec=<端口>]`、
-  `GET /udp/<IP>:<端口>` 转 HTTP TS 流。组播 socket **绑组地址**
-  过滤（绑 0.0.0.0 会在 omcproxy M2U 环境收到全部频道流量）。
-- 同源复用、乱序重排（64 包/200ms，FEC 时 512）、RTP 头剥离、
-  裸 TS 接受、定期 rejoin、末客户端断开 leave。
-- HEAD 探测只回头不占名额；懒发响应头，无数据 5 秒回 503。
+本项目专为中国大陆 IPTV 环境进行优化，实现了运营商级的 FCC（[Fast Channel Change](https://blog.csdn.net/yangzex/article/details/131328837)）快速换台协议，可作为 `udpxy` 和 `msd_lite` 的无缝替代，为 IPTV 用户提供接近原生机顶盒的观看体验。
 
-### FCC 快速换台
-- 电信/中兴/烽火制式：FMT2 请求三连发 → FMT3 响应（端点更新、
-  重定向 ≤5、NAT 打洞）→ 单播突发 → FMT4 同步 join 组播 →
-  FMT5 终止 → 序号对齐无缝交接。信令超时默认 80ms（与 C 版一致）
-  降级纯组播。**已在山东联通临沂中兴线路实测**（FCC 服务器响应
-  不稳定时自动降级，与 C 版行为一致）。
-- 华为制式（`fcc-type=huawei`）：FMT5 请求（32B，带本地 IP 与
-  信令端口）→ FMT6 响应决策表（无单播/单播/重定向）→ NAT 打洞
-  包 → 双 socket（媒体 P / 信令 P+1）单播突发 → FMT8 同步 →
-  FMT9 终止交接。协议编解码有单测对照 C 版；**无华为线路实测**。
+## ✨ 核心功能特性
 
-### RTSP 转 HTTP
-- `GET /rtsp/<host>:<port>/<path>` 与播放列表里的 `rtsp://` 源。
-- OPTIONS/DESCRIBE/SETUP/PLAY/TEARDOWN、UDP 双端口、TCP
-  interleaved 回退、Digest/Basic 鉴权、重定向、keepalive。
-- 中兴 x-NAT 穿透（x-NAT header + UDP 身份打洞包）、STUN 映射
-  发现（`--rtsp-stun-server` 解析兼容，见差距说明）。
-- 时移回看：catchup/playseek 等 query 参数按 C 版规则拼入
-  RTSP URL。本地假 RTSP 服务器集成测试覆盖握手+收流；
-  **无真实运营商单播源实测**（临沂单播需鉴权 token）。
+### 📡 多协议支持
 
-### 播放列表与具名服务
-- `--external-m3u <url>`（别名 `--m3u-url`）拉取上游清单，
-  `--external-m3u-update-interval` 定时刷新（默认 7200s）；
-  配置文件 `[services]` 内嵌清单。https 拉取走系统 curl/wget
-  （二进制不带 TLS 栈）。
-- 每频道生成具名服务 URL `http://<host>/<分组>/<频道>`
-  （重名自动 /2、/3），`/playlist.m3u` 输出改写后清单，
-  保留 EXTINF 属性与 EPG `url-tvg` 头。rtp/udp/rtsp/http 源
-  及 `http://host:port/rtp/...` 包裹形式都识别。
-- `/epg.xml`、`/epg.xml.gz`：按清单 url-tvg 代理 EPG，缓存 1 小时。
+- **RTP->HTTP**：将组播 RTP/UDP 流转换为标准 HTTP 流
+- **RTSP->HTTP**：RTSP 转为 HTTP 视频流，完整支持 RTSP/RTP 协议栈，支持 UDP NAT 穿透 (STUN)
+  - 可以实现 IPTV RTSP 时移源的回看
+- **HTTP->HTTP**：实现了完整反向代理，可以将 IPTV 内网 HLS 源代理到局域网、公网，方便观看
+- **udpxy 兼容性**：完全兼容 udpxy URL 格式
+- **M3U 播放列表集成**：支持 M3U/M3U8 格式，自动识别并转换节目地址，提供标准化的播放列表
+  - 支持外部 M3U URL
+  - 智能识别 RTP/RTSP URL 并转换为 HTTP 代理格式
+  - 自动处理 catchup-source 时移回看地址
+  - 通过 `http://<server:port>/playlist.m3u` 访问转换后的播放列表
+- **抗丢包抗抖动**：支持乱序恢复、FEC 前向纠错技术，保证播放质量
+  - 自动纠正乱序到达的 RTP 包，消除网络抖动导致的花屏
+  - 支持 Reed-Solomon FEC 冗余恢复，可抵抗轻度丢包（需组播上游支持 FEC）
+- **频道快照**：支持通过 HTTP 请求快速获取频道的快照图片，降低播放端解码压力
 
-### Web 界面
-- `/player`（路径可配）、`/status`（路径可配）：原版 web-ui
-  React SPA 前端产物内嵌（与 C 版同一套，含 MSE 播放、节目单/
-  EPG、catchup；status 含连接列表、流量、日志 SSE、管理操作
-  断开客户端/改日志级别/清日志/重载清单）。status 数据由
-  Worker 真实指标填充（pool/send 统计为 0，Rust 版无对应池）；
-  restart-workers 返回 501（线程模型，重启服务代替）；cast
-  API 为空设备桩（castEnabled=false，DMC 未实现）。
-  `?format=json` 或 `/api/status` 仍返回原 JSON（兼容不变）。
-- `/` 有清单时同播放器页。
+### 🏠 局域网设备接入
 
-### HTTP 反代
-- `GET /http/<host>/<path>`、`GET /https/<host>/<path>` 流式反代，
-  Range 透传，chunked 解码；HLS 清单自动改写分片 URL 走反代。
-  https 上游走系统 curl/wget 缓冲转发（非流式）。
+- **HDHomeRun 模拟**：在 Plex、Emby、Jellyfin 等客户端中[手动添加设备](docs/guide/hdhomerun.md)，收看和录制直播频道
+- **DLNA 媒体服务器**：在支持 DLNA 的播放器中[按分组浏览和播放直播频道](docs/guide/dlna-server.md)，无需导入 M3U 播放列表
+- **DLNA 投屏**：在内置 Web 播放器中选择直播频道或回看节目，[投到局域网内的 DLNA 接收设备](docs/guide/dlna-cast.md)
 
-### HDHomeRun / DLNA
-- `--hdhomerun`：`/discover.json`、`/lineup.json`、
-  `/lineup_status.json`、`/lineup.post`、`/device.xml`、
-  `/auto/v<频道号>`，UDP 65001 发现回复（C 版无 UDP 发现，
-  本版额外提供；回复不带 BASE_URL tag，见差距）。
-- `--dlna-dms`：SSDP 通告/M-SEARCH 响应（239.255.255.250:1900），
-  `/dlna/device.xml` 描述、ContentDirectory Browse（分组文件夹）、
-  SCPD、control/event 端点（事件订阅只接受不推送）。
+### ⚡ FCC 快速换台技术
 
-### FEC
-- 中国 IPTV 头端私有 RS-FEC（PT 97/127，12B FEC 头，k+m 组）：
-  解析、组管理、Reed-Solomon 恢复（k=100,m=5 硬编码矩阵与
-  C 版一致），混在媒体端口或 `?fec=<端口>` 独立端口都支持，
-  恢复包喂回重排缓冲。**无真实 FEC 线路实测**。
+- **支持运营商 FCC 协议**：搭配运营商 FCC 服务器，实现毫秒级换台响应，媲美原生 IPTV 机顶盒
+- **快速解码**：FCC 保证了换台时迅速提供 IDR 帧，可供播放器立即解码
 
-### 配置兼容
-- CLI 兼容 C 版全部长选项（--listen/--config/--noconfig/
-  --maxclients/--workers/--external-m3u/--hdhomerun/--dlna-dms/
-  --r2h-token/--hostname/--app-path-prefix 等），未知参数报错。
-- INI 配置文件：`[global]` 键值、`[bind]` 监听、`[services]`
-  内嵌清单；默认读 `/etc/rtp2httpd.conf`，`-C` 禁用，CLI 覆盖。
-- `r2h-token` 鉴权（query 或 X-R2h-Token 头）、CORS 配置、
-  XFF 日志、pid-file、video-snapshot（`?snapshot=1` 调 ffmpeg
-  截一帧 JPEG，需系统有 ffmpeg）。
+### 📊 实时状态监控
 
-## 未实现 / 已知差距（明说）
-- LuCI 界面：无（用 uci 配置 + init 脚本）。
-- DLNA DMC（投屏控制端）：`--dlna-dmc` 只解析不生效；
-  DMS 事件推送、Search、分页简版。
-- HDHomeRun UDP 发现回复不带 BASE_URL/LINEUP_URL tag，
-  非 80 端口时客户端自动发现可能连不上（手动加 discover.json 可用）。
-- https 上游（清单/EPG/反代）靠系统 curl/wget，无则不可用；
-  https 反代为缓冲转发非流式。
-- RTSP STUN：`--rtsp-stun-server` 解析兼容，穿透以 x-NAT 为主路径。
-- 多 worker 进程模型：`--workers` 为 epoll Worker 线程数（非 fork 进程）。
-- `MSG_ZEROCOPY`：实测光猫 loopback 64KB 块 zerocopy 224-276MB/s
-  反慢于 writev 268-397MB/s（页钉住开销），不做；sendmmsg 对 TCP
-  流无收益。access-log 文件输出（只解析）、log-format 定制：无。
-- 华为 FCC、FEC、RTSP 回看均无真实线路实测（见各节标注）。
+- **Web 状态页面**：通过浏览器访问 `http://<server:port>/status` 查看实时运行状态
+- **客户端连接统计**：显示每个连接的 IP、状态、带宽使用、传输数据量
+- **系统日志查看**：实时查看服务器日志，支持动态调整日志级别
+- **远程管理功能**：通过 Web 界面强制断开客户端连接
 
-## 构建与测试
+### 🎬 内置播放器
 
-```sh
-cd rust
-cargo test
-cargo build --release
-./target/release/rtp2httpd-rs --help
-```
+- **浏览器直接使用**：内置基于 Web 的现代化播放器界面，可以在浏览器直接打开播放，桌面/移动端 UI 自适应
+- **快速起播**：搭配 FCC 可实现快速起播、快速换台
+- **支持时移和回看**：支持 EPG 电子节目单，支持时移和回看（需要有 RTSP 回看源）
+- **零开销**：纯 Web 前端实现，对 rtp2httpd 运行几乎没有资源占用（无解码转码开销）
+- **画质增强**：支持自动反交错、AMD FSR 1 超分辨率技术，优化 576i / 1080i 在现代 2K/4K 屏幕上的表现
 
-aarch64 musl 静态二进制与 apk 由 CI 构建
-（`.github/workflows/rust-mvp.yml`），arch `aarch64_cortex-a53`。
-不要在 OpenWrt buildroot 里现编 Rust。
+### 🚀 高性能优化
 
-## 光猫并排测试（5141）
+- **非阻塞 IO 模型**：使用 epoll 事件驱动，高效处理大量并发连接
+- **多核优化**：支持多 worker 进程，充分利用多核 CPU 提高最大吞吐量
+- **缓冲池优化**：预分配缓冲池，避免频繁内存分配，多客户端根据负载动态共享，避免慢客户端吃满资源
+- **同源复用**：同一工作进程内共享组播订阅、RTP 处理和批量缓冲，减少多客户端重复工作
+- **轻量化**：使用纯 C 语言编写，零依赖，适合运行在各种嵌入式设备上（路由器、光猫、NAS 等）
+  - 内置 Web 播放器所有前端资源
+- 查看 **[性能测试报告](https://rtp2httpd.com/reference/benchmark)**（与 msd_lite、udpxy、tvgate 的性能对比）
 
-```sh
-apk add --allow-untrusted ./rtp2httpd-rs-*.apk
-uci set rtp2httpd-rs.main.disabled='0'
-uci commit rtp2httpd-rs
-/etc/init.d/rtp2httpd-rs enable
-/etc/init.d/rtp2httpd-rs start
-```
+## 📹 演示效果
 
-默认 listen 5141、组播 pon0.80、FCC/RTSP pon0.2802、
-FCC 端口段 40100-40200（避开 C 版 40000-40100）。
-验证：`http://192.168.0.1:5141/status`、`/player`；
-播放器订 5141 清单与 C 版 5140 对比换台/缩略图/占用。
+### 快速换台 + 时移回看
 
-正式接管：停 C 版实例后 Rust 版改听 5140
-（`uci set rtp2httpd-rs.main.listen='192.168.0.1:5140'`），
-清单不用改，FCC 端口段可改回 40000-40100。
-卸载/回滚：`apk del rtp2httpd-rs`，C 版不受影响。
+https://github.com/user-attachments/assets/ca1a332f-d6e7-4a1e-be88-92bef67758b3
+
+> [!TIP]
+> 快速换台需要使用针对 IPTV 优化的播放器，例如 [mytv-android](https://github.com/mytv-android/mytv-android) / [TiviMate](https://tivimate.com) / [APTV](https://apps.apple.com/cn/app/aptv/id1630403500) 等（视频中的播放器是 mytv-android）。
+> 常见普通播放器，例如 PotPlayer / IINA 等，没有专门优化起播速度，FCC 效果不明显。
+
+### 内置播放器
+
+https://github.com/user-attachments/assets/d3dab0c0-03c4-453b-86ae-85406e5208eb
+
+> [!TIP]
+> 需要配置 M3U 播放列表后使用，通过浏览器访问 `http://<server:port>/player` 即可打开。
+> 受限于浏览器解码能力，一些频道可能不支持（表现为无音频、画面黑屏）。
+
+### 实时状态监控
+
+<img width="2890" height="1762" alt="web-dashboard" src="https://github.com/user-attachments/assets/09ad1e6e-f21f-4635-9706-04833063ba1b" />
+
+### 25 条 1080p 组播流同时播放
+
+https://github.com/user-attachments/assets/9d531ab6-6c35-4c50-802a-71f88b6b22c5
+
+> [!NOTE]
+> 单流码率 8 Mbps。总仅占用 25% CPU 单核 (i3-N305)，消耗 4MB 内存。
+
+## 📖 文档
+
+- **[快速上手](https://rtp2httpd.com/guide/quick-start)**：OpenWrt 快速配置指南
+- **[安装方式](https://rtp2httpd.com/guide/installation)**：各种平台的安装指南
+
+如果是首次搭建 IPTV 组播转发服务，对相关网络知识比较陌生（DHCP 鉴权、路由、组播、防火墙），推荐先看 [搭建教程](https://rtp2httpd.com/reference/related-resources#iptv-搭建教程)。
+
+## 📄 开源许可
+
+本项目基于 GNU General Public License v2.0 开源协议发布。这意味着：
+
+- ✅ 可以部署在商业环境中（如企业内部使用）
+- ✅ 可以基于它提供收费的 IPTV 转码服务
+- ✅ 可以在有偿 IPTV 咨询服务中使用本软件
+- ✅ 可以销售包含此软件的硬件设备
+- ⚠️ 如果修改代码，必须公开修改后的源代码
+- ⚠️ 如果分发二进制文件，必须同时提供源代码
+- ⚠️ 不能将其闭源后再销售
+
+## 🙏 致谢
+
+- 原始项目 [oskar456/rtp2httpd](https://github.com/oskar456/rtp2httpd) 的开发者们
+- 愿意在互联网上公开 FCC 协议细节的业内人士
+- 所有测试和反馈用户
