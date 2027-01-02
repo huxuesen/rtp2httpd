@@ -1,0 +1,4 @@
+#!/bin/sh
+# Enable the service on boot (instances still gate on enabled=1).
+[ -n "$IPKG_INSTROOT" ] || /etc/init.d/rtp2httpd enable
+exit 0

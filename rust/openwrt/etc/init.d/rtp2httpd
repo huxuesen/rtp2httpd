@@ -1,0 +1,117 @@
+#!/bin/sh /etc/rc.common
+# rtp2httpd (full Rust) procd init script.
+# Drop-in replacement for the C version: same binary path
+# (/usr/bin/rtp2httpd), same UCI config (/etc/config/rtp2httpd,
+# "instance" sections) and same option names, so LuCI apps and the
+# rtl9617c iptv-v2 plugin (which writes the "iptv_v2" instance and
+# restarts this service) work unchanged. Unknown UCI options (e.g.
+# zerocopy_on_send, written by iptv-v2) are ignored, not errors.
+
+START=99
+USE_PROCD=1
+
+append_arg() {
+	local cfg="$1"
+	local var="$2"
+	local opt="$3"
+	local val
+	config_get val "$cfg" "$var"
+	[ -n "$val" ] && procd_append_param command "$opt" "$val"
+}
+
+append_bool() {
+	local cfg="$1"
+	local var="$2"
+	local opt="$3"
+	local val
+	config_get_bool val "$cfg" "$var" '0'
+	[ "$val" = 1 ] && procd_append_param command "$opt"
+}
+
+append_listen() {
+	local addr="$1"
+	[ -n "$addr" ] && procd_append_param command --listen "$addr"
+}
+
+start_instance() {
+	local cfg="$1"
+	local aux
+
+	# Original semantics: enabled=1 runs. The old rtp2httpd-rs package
+	# used disabled=1 to stop; honor it too for migrated configs.
+	config_get_bool aux "$cfg" 'enabled' '0'
+	[ "$aux" = 1 ] || return 1
+	config_get_bool aux "$cfg" 'disabled' '0'
+	[ "$aux" = 1 ] && return 1
+
+	procd_open_instance "$cfg"
+	procd_set_param command /usr/bin/rtp2httpd -C
+	procd_set_param pidfile /var/run/rtp2httpd_${cfg}.pid
+
+	# listen is a UCI list in the original config; a plain option
+	# (old -rs config style) is read as a single-element list too.
+	config_list_foreach "$cfg" listen append_listen
+
+	append_arg "$cfg" verbose "--verbose"
+	append_bool "$cfg" noudpxy "--noudpxy"
+
+	append_arg "$cfg" upstream_interface "--upstream-interface"
+	append_arg "$cfg" upstream_interface_multicast "--upstream-interface-multicast"
+	append_arg "$cfg" upstream_interface_fcc "--upstream-interface-fcc"
+	append_arg "$cfg" upstream_interface_rtsp "--upstream-interface-rtsp"
+	append_arg "$cfg" upstream_interface_http "--upstream-interface-http"
+
+	append_arg "$cfg" fcc_listen_port_range "--fcc-listen-port-range"
+	append_arg "$cfg" fcc_race_ms "--fcc-race-ms"
+	append_arg "$cfg" http_proxy_user_agent "--http-proxy-user-agent"
+	append_arg "$cfg" mcast_rejoin_interval "--mcast-rejoin-interval"
+	append_arg "$cfg" rtsp_stun_server "--rtsp-stun-server"
+	append_arg "$cfg" rtsp_user_agent "--rtsp-user-agent"
+
+	append_arg "$cfg" maxclients "--maxclients"
+	append_arg "$cfg" workers "--workers"
+	append_arg "$cfg" buffer_pool_max_size "--buffer-pool-max-size"
+	append_arg "$cfg" udp_rcvbuf_size "--udp-rcvbuf-size"
+
+	append_arg "$cfg" hostname "--hostname"
+	append_arg "$cfg" r2h_token "--r2h-token"
+	append_arg "$cfg" cors_allow_origin "--cors-allow-origin"
+	append_bool "$cfg" xff "--xff"
+	append_arg "$cfg" app_path_prefix "--app-path-prefix"
+	append_arg "$cfg" player_page_path "--player-page-path"
+	append_arg "$cfg" status_page_path "--status-page-path"
+	append_arg "$cfg" external_m3u "--external-m3u"
+	append_arg "$cfg" external_m3u_update_interval "--external-m3u-update-interval"
+	append_bool "$cfg" use_relative_path_in_m3u "--use-relative-path-in-m3u"
+	append_arg "$cfg" m3u_url "--m3u-url"
+
+	append_arg "$cfg" access_log "--access-log"
+	append_arg "$cfg" log_format "--log-format"
+	append_arg "$cfg" ffmpeg_path "--ffmpeg-path"
+	append_arg "$cfg" ffmpeg_args "--ffmpeg-args"
+	append_bool "$cfg" video_snapshot "--video-snapshot"
+
+	# Rust extras (optional, not written by the original LuCI/iptv-v2).
+	append_arg "$cfg" lan_interface "--lan-interface"
+	append_arg "$cfg" lan_device_name "--lan-device-name"
+	append_bool "$cfg" hdhomerun "--hdhomerun"
+	append_bool "$cfg" dlna_dms "--dlna-dms"
+
+	config_get_bool aux "$cfg" 'respawn' '1'
+	[ "$aux" = 1 ] && procd_set_param respawn
+
+	procd_set_param limits core="unlimited"
+	procd_set_param limits nofile="1000000 1000000"
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+service_triggers() {
+	procd_add_reload_trigger "rtp2httpd"
+}
+
+start_service() {
+	config_load rtp2httpd
+	config_foreach start_instance instance
+}

@@ -1,0 +1,26 @@
+
+config instance
+	option enabled '0'
+	list listen '0.0.0.0:5140'
+	list listen '[::]:5140'
+
+# Managed by the rtl9617c iptv-v2 plugin when its HTTP proxy backend
+# is rtp2httpd: the plugin rewrites this instance (enabled, listen,
+# upstream interfaces, FCC range, external_m3u, ...) and restarts the
+# service. Kept disabled here so a bare install does not grab 5140
+# until configured (via iptv-v2 LuCI, luci-app-rtp2httpd, or by hand).
+config instance 'iptv_v2'
+	option enabled '0'
+	list listen '192.168.0.1:5140'
+	option workers '2'
+	option maxclients '32'
+	option udp_rcvbuf_size '1048576'
+	option mcast_rejoin_interval '30'
+	option fcc_listen_port_range '40000-40100'
+	option player_page_path '/player'
+	option status_page_path '/status'
+	# option upstream_interface 'pon0.2802'
+	# option upstream_interface_multicast 'pon0.80'
+	# option upstream_interface_fcc 'pon0.2802'
+	# option upstream_interface_rtsp 'pon0.2802'
+	# option external_m3u 'https://example.com/playlist.m3u'

@@ -56,19 +56,23 @@ jobs:
             cargo build --release --target aarch64-unknown-linux-musl
           file rust/target/aarch64-unknown-linux-musl/release/rtp2httpd-rs
           ls -lh rust/target/aarch64-unknown-linux-musl/release/rtp2httpd-rs
-          DATE=$(TZ=Asia/Shanghai date +%Y.%m.%d-%H%M)
+          DATE=$(TZ=Asia/Shanghai date +%Y%m%d-%H%M)
           echo "DATE=${DATE}" >> "$GITHUB_ENV"
           VER=$(grep -m1 '^version' rust/Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
           echo "VER=${VER}" >> "$GITHUB_ENV"
       - name: Assemble apk package root
         run: |
           set -eux
+          # Drop-in replacement for the C package: same package name,
+          # binary path, init script and UCI config, so LuCI apps and
+          # the rtl9617c iptv-v2 plugin recognize it unchanged. Only
+          # the apk *filename* carries "rust" + date for identification.
           mkdir -p pkg/usr/bin pkg/etc/init.d pkg/etc/config dist
           install -m0755 rust/target/aarch64-unknown-linux-musl/release/rtp2httpd-rs \
-            pkg/usr/bin/rtp2httpd-rs
-          install -m0755 rust/openwrt/etc/init.d/rtp2httpd-rs pkg/etc/init.d/rtp2httpd-rs
-          install -m0644 rust/openwrt/etc/config/rtp2httpd-rs pkg/etc/config/rtp2httpd-rs
-          cp pkg/usr/bin/rtp2httpd-rs "dist/rtp2httpd-rs-aarch64-${DATE}"
+            pkg/usr/bin/rtp2httpd
+          install -m0755 rust/openwrt/etc/init.d/rtp2httpd pkg/etc/init.d/rtp2httpd
+          install -m0644 rust/openwrt/etc/config/rtp2httpd pkg/etc/config/rtp2httpd
+          cp pkg/usr/bin/rtp2httpd "dist/rtp2httpd-rust-aarch64-${DATE}"
       - name: Build apk with apk-tools
         run: |
           set -eux
@@ -78,16 +82,18 @@ jobs:
           APK="$(find apktools -name 'apk.static' -o -name 'apk' | head -1)"
           chmod +x "$APK"
           "$APK" mkpkg \
-            --info "name:rtp2httpd-rs" \
-            --info "version:${VER}-r8" \
+            --info "name:rtp2httpd" \
+            --info "version:${VER}-r9" \
             --info "arch:aarch64_cortex-a53" \
-            --info "description:rtp2httpd full Rust (RTP/UDP/RTSP to HTTP, FCC, playlist, DLNA, HDHomeRun)" \
+            --info "description:rtp2httpd full Rust drop-in replacement (RTP/UDP/RTSP to HTTP, FCC, playlist, DLNA, HDHomeRun)" \
             --info "license:GPL-2.0" \
             --info "depends:libc" \
+            --info "provides:rtp2httpd-any" \
+            --script "post-install:rust/openwrt/scripts/post-install" \
             --files pkg \
-            --output "dist/rtp2httpd-rs-${VER}-r8-aarch64_cortex-a53-${DATE}.apk"
+            --output "dist/rtp2httpd-rust-${VER}-r9-${DATE}.apk"
           ls -lh dist/
       - uses: actions/upload-artifact@v4
         with:
-          name: rtp2httpd-rs-aarch64-apk-${{ env.DATE }}
+          name: rtp2httpd-rust-${{ env.VER }}-r9-${{ env.DATE }}
           path: dist/*

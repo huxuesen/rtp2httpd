@@ -119,22 +119,27 @@ aarch64 musl 静态二进制与 apk 由 CI 构建
 （`.github/workflows/rust-mvp.yml`），arch `aarch64_cortex-a53`。
 不要在 OpenWrt buildroot 里现编 Rust。
 
-## 光猫并排测试（5141）
+## OpenWrt 安装（原版替身包）
+
+CI 生成的 apk 文件名带 rust 与北京时间分钟
+（如 `rtp2httpd-rust-0.2.0-r9-20270102-0930.apk`），
+但**包名、二进制、init、UCI 配置与 C 版完全同名**
+（包 `rtp2httpd`、`/usr/bin/rtp2httpd`、`/etc/init.d/rtp2httpd`、
+`/etc/config/rtp2httpd`，provides `rtp2httpd-any`），
+是原版的直接替身：luci-app-rtp2httpd 与 rtl9617c iptv-v2
+插件（写 `iptv_v2` 实例并重启服务）无感识别。版本 0.2.0-r9
+与原版 3.17.2 明确区分；注意版本号低于原版，`apk upgrade`
+走固件 feed 时可能被原版覆盖，升级后留意，必要时重装本包。
 
 ```sh
-apk add --allow-untrusted ./rtp2httpd-rs-*.apk
-uci set rtp2httpd-rs.main.disabled='0'
-uci commit rtp2httpd-rs
-/etc/init.d/rtp2httpd-rs enable
-/etc/init.d/rtp2httpd-rs start
+apk add --allow-untrusted ./rtp2httpd-rust-*.apk
 ```
 
-默认 listen 5141、组播 pon0.80、FCC/RTSP pon0.2802、
-FCC 端口段 40100-40200（避开 C 版 40000-40100）。
-验证：`http://192.168.0.1:5141/status`、`/player`；
-播放器订 5141 清单与 C 版 5140 对比换台/缩略图/占用。
+装完即替换 C 版（旧 `rtp2httpd-rs` 并排包如有先 `apk del`）。
+默认配置带禁用的 `iptv_v2` 实例骨架；经 iptv-v2 LuCI 启用
+HTTP 代理（backend 选 rtp2httpd）或手工 `uci set
+rtp2httpd.iptv_v2.enabled='1'` 后重启服务即可。
+验证：`http://192.168.0.1:5140/status`、`/player`、`/playlist.m3u`。
 
-正式接管：停 C 版实例后 Rust 版改听 5140
-（`uci set rtp2httpd-rs.main.listen='192.168.0.1:5140'`），
-清单不用改，FCC 端口段可改回 40000-40100。
-卸载/回滚：`apk del rtp2httpd-rs`，C 版不受影响。
+回滚：从固件 feed 重装原版 `apk add rtp2httpd`（或刷回带
+C 版的固件），配置同名同格式不用改。
