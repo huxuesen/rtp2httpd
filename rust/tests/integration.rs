@@ -150,7 +150,10 @@ fn playlist_named_service_player_discovery() {
     assert!(playlist.contains("/Test/Chan1"), "{playlist}");
     assert!(playlist.contains("url-tvg"));
     let player = get("/player");
-    assert!(player.contains("Chan1"));
+    assert!(player.contains("rtp2httpd Player"), "{player}");
+    assert!(player.contains("__RTP2HTTPD_CONFIG__"));
+    let status = get("/status");
+    assert!(status.contains("rtp2httpd Status"), "{status}");
     let discover = get("/discover.json");
     assert!(discover.contains("HDHomeRun") || discover.contains("FriendlyName"), "{discover}");
     let lineup = get("/lineup.json");

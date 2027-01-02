@@ -21,6 +21,7 @@ pub struct Server {
 }
 
 pub fn serve(cfg: Arc<Config>, manager: Arc<Manager>) -> Result<(), String> {
+    let _ = server_start_ms();
     let playlist = PlaylistStore::new(cfg.clone());
     let server = Arc::new(Server {
         cfg: cfg.clone(),
@@ -233,7 +234,7 @@ fn handle_client(mut stream: TcpStream, server: Arc<Server>) {
         return;
     };
     let head_only = req.method == "HEAD";
-    if req.method != "GET" && !head_only && req.method != "POST" && req.method != "SUBSCRIBE"
+    if req.method != "GET" && !head_only && req.method != "POST" && req.method != "PUT" && req.method != "SUBSCRIBE"
         && req.method != "UNSUBSCRIBE"
     {
         respond_text(&mut stream, cfg, 405, "Method Not Allowed", "text/plain", "GET only\n", false);
@@ -270,29 +271,53 @@ fn handle_client(mut stream: TcpStream, server: Arc<Server>) {
         .clone()
         .unwrap_or_else(|| "/player".to_string());
 
-    // --- status page (HTML, or JSON with ?format=json / Accept) ---
-    if path == cfg.status_page_path || path == "/status" || path == "/api/status" {
-        let want_json = path == "/api/status"
-            || query_param(&req.query, "format") == Some("json")
-            || req
-                .header("accept")
-                .map(|a| a.contains("application/json"))
-                .unwrap_or(false);
-        if want_json {
-            let body = status_json(&server);
-            respond_text(&mut stream, cfg, 200, "OK", "application/json", &body, head_only);
-        } else {
-            let body = status_html(&server);
-            respond_text(&mut stream, cfg, 200, "OK", "text/html; charset=utf-8", &body, head_only);
-        }
+    // --- status page: original web-ui SPA + SSE + management API ---
+    let status_base = cfg.status_page_path.trim_end_matches('/').to_string();
+    if path == "/api/status"
+        || (path == status_base || path == "/status")
+            && (query_param(&req.query, "format") == Some("json")
+                || req.header("accept").map(|a| a.contains("application/json")).unwrap_or(false))
+    {
+        let body = status_json(&server);
+        respond_text(&mut stream, cfg, 200, "OK", "application/json", &body, head_only);
+        return;
+    }
+    if path == status_base || path == "/status" {
+        serve_embedded_html(&mut stream, cfg, STATUS_HTML, head_only);
+        return;
+    }
+    if path == format!("{status_base}/sse") || path == "/status/sse" {
+        serve_status_sse(&mut stream, &server);
+        return;
+    }
+    if let Some(api) = path
+        .strip_prefix(&format!("{status_base}/api/"))
+        .or_else(|| path.strip_prefix("/status/api/"))
+    {
+        handle_status_api(&mut stream, &server, &req, api, head_only);
         return;
     }
 
-    // --- player page ---
+    // --- player page: original web-ui SPA (MSE) ---
     if path == player_path || path == "/player" {
-        let body = player_html(&server, &req);
-        respond_text(&mut stream, cfg, 200, "OK", "text/html; charset=utf-8", &body, head_only);
+        serve_embedded_html(&mut stream, cfg, PLAYER_HTML, head_only);
         return;
+    }
+    if path == "/status.webmanifest" || path == "/player.webmanifest" {
+        let player = path.starts_with("/player");
+        let name = if player { "R2H \\u64ad\\u653e\\u5668" } else { "R2H \\u9762\\u677f" };
+        let start = if player { &player_path } else { &status_base };
+        let body = format!(
+            "{{\"name\":\"{name}\",\"short_name\":\"{name}\",\"start_url\":\".{start}\",\"display\":\"standalone\",\"icons\":[{{\"src\":\"./assets/icon-192.png\",\"sizes\":\"192x192\",\"type\":\"image/png\"}},{{\"src\":\"./assets/icon-512.png\",\"sizes\":\"512x512\",\"type\":\"image/png\"}}]}}"
+        );
+        respond_text(&mut stream, cfg, 200, "OK", "application/manifest+json", &body, head_only);
+        return;
+    }
+    if let Some(asset) = path.strip_prefix("/assets/") {
+        if let Some((ct, gz, body)) = embedded_asset(asset) {
+            respond_asset(&mut stream, cfg, ct, gz, body, head_only);
+            return;
+        }
     }
 
     // --- playlist ---
@@ -397,8 +422,7 @@ fn handle_client(mut stream: TcpStream, server: Arc<Server>) {
 
     if path == "/" {
         if !server.playlist.is_empty() || cfg.m3u_url.is_some() {
-            let body = player_html(&server, &req);
-            respond_text(&mut stream, cfg, 200, "OK", "text/html; charset=utf-8", &body, head_only);
+            serve_embedded_html(&mut stream, cfg, PLAYER_HTML, head_only);
         } else {
             respond_text(
                 &mut stream, cfg, 200, "OK", "text/plain; charset=utf-8",
@@ -1176,79 +1200,264 @@ fn status_json(server: &Server) -> String {
     body
 }
 
-fn status_html(server: &Server) -> String {
-    let channels = server.manager.status();
-    let mut rows = String::new();
-    for c in &channels {
-        rows.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{:.1} MB</td><td>{:.1} MB</td><td>{}</td><td>{}</td><td>{}s</td></tr>",
-            html_escape(&c.label),
-            c.clients,
-            c.packets_in,
-            c.bytes_in as f64 / 1e6,
-            c.bytes_out as f64 / 1e6,
-            c.dropped_slow,
-            html_escape(&c.fcc_state),
-            c.uptime_secs
+// ---------------------------------------------------------------------------
+// Embedded original web-ui (status + player SPAs), extracted verbatim
+// from src/embedded_web_data.h (same repo, GPL-2.0). JS/CSS/wasm are
+// served gzip-encoded exactly as the C version does.
+// ---------------------------------------------------------------------------
+
+const STATUS_HTML: &[u8] = include_bytes!("../assets/status.html");
+const PLAYER_HTML: &[u8] = include_bytes!("../assets/player.html");
+
+fn embedded_asset(name: &str) -> Option<(&'static str, bool, &'static [u8])> {
+    match name {
+        "status-DlG2jS1e.js" => Some((
+            "application/javascript; charset=utf-8",
+            true,
+            include_bytes!("../assets/status-DlG2jS1e.js.gz"),
+        )),
+        "player-DYBlQYPj.js" => Some((
+            "application/javascript; charset=utf-8",
+            true,
+            include_bytes!("../assets/player-DYBlQYPj.js.gz"),
+        )),
+        "use-theme-BgpxPHbH.js" => Some((
+            "application/javascript; charset=utf-8",
+            true,
+            include_bytes!("../assets/use-theme-BgpxPHbH.js.gz"),
+        )),
+        "use-theme-D8up5Duj.css" => Some((
+            "text/css; charset=utf-8",
+            true,
+            include_bytes!("../assets/use-theme-D8up5Duj.css.gz"),
+        )),
+        "mp2_decoder-CMFklPnV.wasm" => Some((
+            "application/wasm",
+            true,
+            include_bytes!("../assets/mp2_decoder-CMFklPnV.wasm.gz"),
+        )),
+        "icon-192.png" => Some(("image/png", false, include_bytes!("../assets/icon-192.png"))),
+        "icon-512.png" => Some(("image/png", false, include_bytes!("../assets/icon-512.png"))),
+        _ => None,
+    }
+}
+
+fn respond_asset(
+    stream: &mut TcpStream,
+    cfg: &Config,
+    content_type: &str,
+    gz: bool,
+    body: &[u8],
+    head_only: bool,
+) {
+    let cors = cfg.cors_allow_origin.as_deref().unwrap_or("*");
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n{}Content-Length: {}\r\nCache-Control: public, max-age=31536000, immutable\r\nAccess-Control-Allow-Origin: {cors}\r\nConnection: close\r\n\r\n",
+        if gz { "Content-Encoding: gzip\r\n" } else { "" },
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    if !head_only {
+        let _ = stream.write_all(body);
+    }
+}
+
+/// Inject runtime config after <head> like the C embedded handler.
+fn serve_embedded_html(stream: &mut TcpStream, cfg: &Config, html: &[u8], head_only: bool) {
+    let prefix = &cfg.app_path_prefix;
+    let injection = format!(
+        "<base href=\"{prefix}/\">\n<script>window.__RTP2HTTPD_CONFIG__={{\"appPathPrefix\":\"{}\",\"logLevel\":{},\"castEnabled\":{}}};</script>\n",
+        json_escape(prefix),
+        crate::channel::log_level(),
+        if cfg.dlna_dmc { "true" } else { "false" }
+    );
+    let text = String::from_utf8_lossy(html);
+    let body = match text.find("<head>") {
+        Some(i) => format!("{}{}{}", &text[..i + 6], injection, &text[i + 6..]),
+        None => format!("{injection}{text}"),
+    };
+    respond_text(stream, cfg, 200, "OK", "text/html; charset=utf-8", &body, head_only);
+}
+
+fn server_start_ms() -> u64 {
+    static START: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *START.get_or_init(crate::channel::unix_ms)
+}
+
+/// C-version StatusPayload (web-ui/src/types.ts), real worker metrics.
+fn status_payload_json(server: &Server, logs_mode: &str, logs: &[crate::channel::LogEntry]) -> String {
+    let cfg = &server.cfg;
+    let clients = crate::channel::clients_snapshot();
+    let now_ms = crate::channel::unix_ms();
+    let mut total_bytes: u64 = 0;
+    let mut total_bw: u64 = 0;
+    let mut clients_json = String::new();
+    for (i, c) in clients.iter().enumerate() {
+        if i > 0 {
+            clients_json.push(',');
+        }
+        total_bytes += c.bytes_sent;
+        total_bw += c.bandwidth;
+        clients_json.push_str(&format!(
+            "{{\"clientId\":\"{}\",\"workerPid\":{},\"durationMs\":{},\"clientAddr\":\"{}\",\"serviceUrl\":\"{}\",\"state\":{},\"bytesSent\":{},\"currentBandwidth\":{},\"queueBytes\":{},\"queueLimitBytes\":{},\"queueBytesHighwater\":{},\"droppedBytes\":{},\"slow\":{}}}",
+            json_escape(&c.client_id),
+            std::process::id(),
+            c.started.elapsed().as_millis(),
+            json_escape(&c.peer),
+            json_escape(&c.service_url),
+            c.state,
+            c.bytes_sent,
+            c.bandwidth,
+            c.queue_bytes,
+            c.queue_limit_bytes,
+            c.queue_highwater,
+            c.dropped_bytes,
+            c.slow
         ));
     }
-    if rows.is_empty() {
-        rows = "<tr><td colspan=\"8\">no active channels</td></tr>".to_string();
+    let n_workers = server.manager.worker_count();
+    let mut workers_json = String::new();
+    for w in 0..n_workers {
+        if w > 0 {
+            workers_json.push(',');
+        }
+        let mine: Vec<_> = clients.iter().filter(|c| c.worker_idx == w).collect();
+        let w_bytes: u64 = mine.iter().map(|c| c.bytes_sent).sum();
+        let w_bw: u64 = mine.iter().map(|c| c.bandwidth).sum();
+        workers_json.push_str(&format!(
+            "{{\"id\":{w},\"pid\":{},\"activeClients\":{},\"totalBandwidth\":{w_bw},\"totalBytes\":{w_bytes},\"send\":{{\"total\":0,\"eagain\":0,\"enobufs\":0,\"batch\":0}},\"pool\":{{\"total\":0,\"free\":0,\"used\":0,\"max\":0,\"expansions\":0,\"exhaustions\":0,\"utilization\":0}},\"controlPool\":{{\"total\":0,\"free\":0,\"used\":0,\"max\":0,\"expansions\":0,\"exhaustions\":0,\"utilization\":0}}}}",
+            std::process::id(),
+            mine.len()
+        ));
+    }
+    let mut logs_json = String::new();
+    for (i, l) in logs.iter().enumerate() {
+        if i > 0 {
+            logs_json.push(',');
+        }
+        logs_json.push_str(&format!(
+            "{{\"timestamp\":{},\"levelName\":\"{}\",\"message\":\"{}\"}}",
+            l.timestamp_ms,
+            json_escape(&l.level_name),
+            json_escape(&l.message)
+        ));
     }
     format!(
-        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-<title>rtp2httpd-rs status</title><style>body{{font-family:system-ui;margin:1em;background:#111;color:#eee}}\
-table{{border-collapse:collapse;width:100%}}td,th{{border:1px solid #444;padding:4px 8px;text-align:left}}\
-a{{color:#6cf}}</style></head><body><h2>{}</h2>\
-<p>clients: {} | <a href=\"/playlist.m3u\">playlist.m3u</a> | <a href=\"/player\">player</a> | \
-<a href=\"?format=json\">JSON</a></p>\
-<table><tr><th>channel</th><th>clients</th><th>packets</th><th>in</th><th>out</th><th>dropped</th><th>state</th><th>uptime</th></tr>{rows}</table>\
-<script>setTimeout(()=>location.reload(),5000)</script></body></html>",
+        "{{\"serverStartTime\":{},\"uptimeMs\":{},\"currentLogLevel\":{},\"version\":\"{}\",\"maxClients\":{},\"clients\":[{}],\"totalClients\":{},\"totalBytesSent\":{},\"totalBandwidth\":{},\"pool\":{{\"total\":0,\"free\":0,\"used\":0,\"max\":0,\"expansions\":0,\"exhaustions\":0,\"utilization\":0}},\"controlPool\":{{\"total\":0,\"free\":0,\"used\":0,\"max\":0,\"expansions\":0,\"exhaustions\":0,\"utilization\":0}},\"send\":{{\"total\":0,\"eagain\":0,\"enobufs\":0,\"batch\":0}},\"workers\":[{}],\"logsMode\":\"{logs_mode}\",\"logs\":[{}]}}",
+        server_start_ms(),
+        now_ms.saturating_sub(server_start_ms()),
+        crate::channel::log_level(),
         crate::config::VERSION,
-        server.manager.total_clients.load(Ordering::Relaxed)
+        cfg.maxclients,
+        clients_json,
+        clients.len(),
+        total_bytes,
+        total_bw,
+        workers_json,
+        logs_json
     )
 }
 
-fn player_html(server: &Server, req: &Request) -> String {
-    let base = base_url(req, &server.cfg);
-    let pl = server.playlist.snapshot();
-    let mut items = String::new();
-    for svc in &pl.services {
-        let url = format!("{base}/{}", crate::playlist::url_encode(&svc.name));
-        let logo = svc
-            .logo
-            .as_ref()
-            .map(|l| format!("<img src=\"{}\" loading=\"lazy\" onerror=\"this.remove()\">", html_escape(l)))
-            .unwrap_or_default();
-        items.push_str(&format!(
-            "<div class=\"ch\" data-url=\"{}\" data-name=\"{}\">{logo}<span>{}</span><small>{}</small></div>",
-            html_escape(&url),
-            html_escape(&svc.display_name),
-            html_escape(&svc.display_name),
-            html_escape(&svc.group)
-        ));
+fn serve_status_sse(stream: &mut TcpStream, server: &Server) {
+    let cors = server.cfg.cors_allow_origin.as_deref().unwrap_or("*");
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: {cors}\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(head.as_bytes()).is_err() {
+        return;
     }
-    if items.is_empty() {
-        items = "<p>no playlist configured; use /rtp/&lt;ip&gt;:&lt;port&gt; directly</p>".to_string();
+    stream.set_nodelay(true).ok();
+    let mut sent_logs = 0usize;
+    let mut first = true;
+    loop {
+        let all_logs = crate::channel::logs_snapshot();
+        let (mode, logs): (&str, &[crate::channel::LogEntry]) = if first {
+            sent_logs = all_logs.len();
+            ("full", &all_logs[..])
+        } else if all_logs.len() > sent_logs {
+            let new = &all_logs[sent_logs..];
+            sent_logs = all_logs.len();
+            ("incremental", new)
+        } else {
+            if all_logs.len() < sent_logs {
+                sent_logs = all_logs.len();
+            }
+            ("none", &[])
+        };
+        first = false;
+        let payload = status_payload_json(server, mode, logs);
+        if stream
+            .write_all(format!("data: {payload}\n\n").as_bytes())
+            .is_err()
+        {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(500));
     }
-    format!(
-        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-<title>rtp2httpd-rs player</title><style>body{{font-family:system-ui;margin:0;background:#111;color:#eee}}\
-video{{width:100%;max-height:56vh;background:#000}}\
-#list{{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px;padding:8px}}\
-.ch{{background:#222;border-radius:8px;padding:8px;cursor:pointer;display:flex;flex-direction:column;gap:4px}}\
-.ch:hover{{background:#333}}.ch img{{height:36px;object-fit:contain}}.ch small{{color:#999}}\
-#bar{{padding:8px;display:flex;gap:8px;align-items:center}}input{{flex:1;padding:6px}}</style></head><body>\
-<video id=\"v\" controls autoplay playsinline></video>\
-<div id=\"bar\"><strong id=\"now\">select channel</strong><input id=\"q\" placeholder=\"search\">\
-<a href=\"/playlist.m3u\" style=\"color:#6cf\">playlist</a><a href=\"/status\" style=\"color:#6cf\">status</a></div>\
-<div id=\"list\">{items}</div>\
-<script>const v=document.getElementById('v');\
-document.querySelectorAll('.ch').forEach(el=>el.onclick=()=>{{\
-document.getElementById('now').textContent=el.dataset.name;\
-v.src=el.dataset.url;v.play().catch(()=>{{}});window.scrollTo(0,0);}});\
-document.getElementById('q').oninput=e=>{{const q=e.target.value.toLowerCase();\
-document.querySelectorAll('.ch').forEach(el=>el.style.display=el.dataset.name.toLowerCase().includes(q)?'':'none');}};\
-</script></body></html>"
-    )
+}
+
+fn form_param(body: &[u8], name: &str) -> Option<String> {
+    let text = String::from_utf8_lossy(body);
+    text.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        if k == name {
+            Some(url_decode(&v.replace('+', " ")))
+        } else {
+            None
+        }
+    })
+}
+
+fn handle_status_api(
+    stream: &mut TcpStream,
+    server: &Server,
+    req: &Request,
+    api: &str,
+    head_only: bool,
+) {
+    let cfg = &server.cfg;
+    let ok = |stream: &mut TcpStream| {
+        respond_text(stream, cfg, 200, "OK", "application/json", "{\"ok\":true}", head_only)
+    };
+    match api {
+        "disconnect" => {
+            let id = form_param(&req.body, "client_id").unwrap_or_default();
+            if server.manager.disconnect_client(&id) {
+                ok(stream);
+            } else {
+                respond_text(stream, cfg, 404, "Not Found", "application/json",
+                    "{\"error\":\"client not found\"}", head_only);
+            }
+        }
+        "log-level" => {
+            let level = form_param(&req.body, "level")
+                .and_then(|v| v.parse::<i32>().ok())
+                .unwrap_or(1);
+            crate::channel::set_log_level(level);
+            ok(stream);
+        }
+        "clear-logs" => {
+            crate::channel::clear_logs();
+            ok(stream);
+        }
+        "reload-config" => {
+            // Playlist/EPG refresh is the reloadable part in Rust版.
+            server.playlist.refresh_now();
+            ok(stream);
+        }
+        "restart-workers" => {
+            respond_text(stream, cfg, 501, "Not Implemented", "application/json",
+                "{\"error\":\"workers are threads in Rust version; restart the service\"}", head_only);
+        }
+        "cast" => {
+            respond_text(stream, cfg, 200, "OK", "application/json",
+                "{\"searching\":false,\"devices\":[]}", head_only);
+        }
+        _ if api.starts_with("cast/") => {
+            respond_text(stream, cfg, 501, "Not Implemented", "application/json",
+                "{\"error\":\"cast_not_enabled\"}", head_only);
+        }
+        _ => respond_text(stream, cfg, 404, "Not Found", "application/json",
+            "{\"error\":\"unknown api\"}", head_only),
+    }
 }

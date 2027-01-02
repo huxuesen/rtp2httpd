@@ -51,10 +51,14 @@
 - `/epg.xml`、`/epg.xml.gz`：按清单 url-tvg 代理 EPG，缓存 1 小时。
 
 ### Web 界面
-- `/player`（路径可配）：频道列表+搜索+播放页（简版，
-  浏览器原生 video 元素；TS 直放能力取决于浏览器）。
-- `/status`（路径可配）：HTML 状态页；`?format=json` 或
-  `/api/status` 返回 JSON（频道/客户端/字节/丢弃/FCC 状态）。
+- `/player`（路径可配）、`/status`（路径可配）：原版 web-ui
+  React SPA 前端产物内嵌（与 C 版同一套，含 MSE 播放、节目单/
+  EPG、catchup；status 含连接列表、流量、日志 SSE、管理操作
+  断开客户端/改日志级别/清日志/重载清单）。status 数据由
+  Worker 真实指标填充（pool/send 统计为 0，Rust 版无对应池）；
+  restart-workers 返回 501（线程模型，重启服务代替）；cast
+  API 为空设备桩（castEnabled=false，DMC 未实现）。
+  `?format=json` 或 `/api/status` 仍返回原 JSON（兼容不变）。
 - `/` 有清单时同播放器页。
 
 ### HTTP 反代
@@ -96,9 +100,10 @@
 - https 上游（清单/EPG/反代）靠系统 curl/wget，无则不可用；
   https 反代为缓冲转发非流式。
 - RTSP STUN：`--rtsp-stun-server` 解析兼容，穿透以 x-NAT 为主路径。
-- 播放器页为简版（无 mpegts.js MSE 集成、无 EPG 节目单展示）。
-- 多 worker 进程模型：`--workers` 接受但忽略（线程模型）。
-- `MSG_ZEROCOPY`、access-log 文件输出（只解析）、log-format 定制：无。
+- 多 worker 进程模型：`--workers` 为 epoll Worker 线程数（非 fork 进程）。
+- `MSG_ZEROCOPY`：实测光猫 loopback 64KB 块 zerocopy 224-276MB/s
+  反慢于 writev 268-397MB/s（页钉住开销），不做；sendmmsg 对 TCP
+  流无收益。access-log 文件输出（只解析）、log-format 定制：无。
 - 华为 FCC、FEC、RTSP 回看均无真实线路实测（见各节标注）。
 
 ## 构建与测试

@@ -26,6 +26,123 @@ use crate::rtp;
 
 pub fn log(msg: &str) {
     eprintln!("[rtp2httpd-rs] {msg}");
+    let mut ring = log_ring().lock().unwrap();
+    if ring.len() >= 500 {
+        ring.pop_front();
+    }
+    ring.push_back(LogEntry {
+        timestamp_ms: unix_ms(),
+        level_name: "INFO".to_string(),
+        message: msg.to_string(),
+    });
+}
+
+pub fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Clone)]
+pub struct LogEntry {
+    pub timestamp_ms: u64,
+    pub level_name: String,
+    pub message: String,
+}
+
+fn log_ring() -> &'static Mutex<std::collections::VecDeque<LogEntry>> {
+    static RING: std::sync::OnceLock<Mutex<std::collections::VecDeque<LogEntry>>> =
+        std::sync::OnceLock::new();
+    RING.get_or_init(|| Mutex::new(std::collections::VecDeque::new()))
+}
+
+pub fn logs_snapshot() -> Vec<LogEntry> {
+    log_ring().lock().unwrap().iter().cloned().collect()
+}
+
+pub fn clear_logs() {
+    log_ring().lock().unwrap().clear();
+}
+
+static LOG_LEVEL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
+pub fn log_level() -> i32 {
+    LOG_LEVEL.load(Ordering::Relaxed)
+}
+pub fn set_log_level(n: i32) {
+    LOG_LEVEL.store(n, Ordering::Relaxed);
+}
+
+/// Live HTTP client registry for the status page (C-version payload).
+#[derive(Clone)]
+pub struct ClientInfo {
+    pub client_id: String,
+    pub worker_idx: usize,
+    pub peer: String,
+    pub service_url: String,
+    pub state: u32,
+    pub started: Instant,
+    pub bytes_sent: u64,
+    pub bandwidth: u64,
+    pub queue_bytes: u64,
+    pub queue_limit_bytes: u64,
+    pub queue_highwater: u64,
+    pub dropped_bytes: u64,
+    pub slow: bool,
+    last_bytes: u64,
+    last_sample: Instant,
+}
+
+fn client_registry() -> &'static Mutex<HashMap<String, ClientInfo>> {
+    static REG: std::sync::OnceLock<Mutex<HashMap<String, ClientInfo>>> =
+        std::sync::OnceLock::new();
+    REG.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn clients_snapshot() -> Vec<ClientInfo> {
+    let mut v: Vec<ClientInfo> = client_registry().lock().unwrap().values().cloned().collect();
+    v.sort_by(|a, b| a.client_id.cmp(&b.client_id));
+    v
+}
+
+fn registry_upsert(info: ClientInfo) {
+    let mut reg = client_registry().lock().unwrap();
+    match reg.get_mut(&info.client_id) {
+        Some(old) => {
+            let dt = old.last_sample.elapsed().as_secs_f64();
+            if dt >= 0.2 {
+                old.bandwidth =
+                    (info.bytes_sent.saturating_sub(old.last_bytes) as f64 / dt) as u64;
+                old.last_bytes = info.bytes_sent;
+                old.last_sample = Instant::now();
+            }
+            old.state = info.state;
+            old.bytes_sent = info.bytes_sent;
+            old.queue_bytes = info.queue_bytes;
+            old.queue_highwater = old.queue_highwater.max(info.queue_highwater);
+            old.dropped_bytes = info.dropped_bytes;
+            old.slow = info.slow;
+        }
+        None => {
+            reg.insert(info.client_id.clone(), info);
+        }
+    }
+}
+
+fn registry_remove(client_id: &str) {
+    client_registry().lock().unwrap().remove(client_id);
+}
+
+/// Map our fcc_state label to the C ClientState enum values.
+fn state_code(label: &str) -> u32 {
+    match label {
+        "init" => 1,
+        "requested" | "huawei-requested" => 2,
+        "unicast-pending" | "huawei-unicast-pending" => 3,
+        "unicast-active" => 4,
+        "mcast-requested" => 5,
+        _ => 6, // multicast active / none
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -302,13 +419,29 @@ impl Manager {
     ) -> Result<(), String> {
         let source_id = source.id();
         let (channel, _created) = self.get_or_create_channel(&source)?;
+        let service_url = source.label();
         self.worker_for(&source_id).send(WorkerCmd::AddClient {
             channel,
             source,
             stream,
             peer,
+            service_url,
         });
         Ok(())
+    }
+
+    pub fn disconnect_client(&self, client_id: &str) -> bool {
+        let exists = client_registry().lock().unwrap().contains_key(client_id);
+        if exists {
+            for w in self.workers.lock().unwrap().iter() {
+                w.send(WorkerCmd::DisconnectClient(client_id.to_string()));
+            }
+        }
+        exists
+    }
+
+    pub fn worker_count(&self) -> usize {
+        self.cfg.workers.clamp(1, 32)
     }
 
     pub fn unsubscribe(&self, sub: &Subscription) {
@@ -492,6 +625,11 @@ struct FccSession {
     unicast_start: Option<Instant>,
     redirects: u32,
     pending_mcast: Vec<(Option<u16>, Box<[u8]>)>,
+    /// When the FCC request was sent (race deadline base).
+    started: Instant,
+    /// Multicast pre-joined in parallel with the FCC request and
+    /// being buffered; cleared when FCC wins or fallback happens.
+    racing: bool,
 }
 
 impl FccSession {
@@ -539,6 +677,10 @@ struct Upstream {
     flushed: Vec<Arc<Vec<u8>>>,
     /// Reclaimed batch buffer for reuse (avoids a 64KB alloc/flush).
     spare_batch: Option<Vec<u8>>,
+    /// Adaptive batching profile set by the owning worker from its
+    /// current load (see Worker::batch_profile).
+    batch_limit: usize,
+    batch_wait: Duration,
 }
 
 impl Upstream {
@@ -583,6 +725,21 @@ impl Upstream {
             iface_ip
         ));
         Ok(())
+    }
+
+    /// Pre-join multicast in parallel with the FCC request. Packets
+    /// are buffered (see on_mcast_media); if FCC wins we leave again,
+    /// if it fails fallback starts from the buffer with no IGMP join
+    /// latency. Best-effort: a failed pre-join just means FCC-only.
+    fn start_fcc_race(&mut self) {
+        match self.join_multicast() {
+            Ok(()) => {
+                if let Some(f) = self.fcc.as_mut() {
+                    f.racing = true;
+                }
+            }
+            Err(e) => log(&format!("FCC race pre-join failed ({e}), FCC only")),
+        }
     }
 
     fn leave_multicast(&mut self) {
@@ -665,6 +822,21 @@ impl Upstream {
         }
         if became_active {
             self.set_fcc_state_label("unicast-active");
+            // FCC won the race: drop buffered multicast and leave the
+            // group so we do not receive (and discard) the same stream
+            // twice during the unicast burst. Sync notification will
+            // re-join as before.
+            let was_racing = match self.fcc.as_mut() {
+                Some(f) if f.racing => {
+                    f.racing = false;
+                    f.pending_mcast.clear();
+                    true
+                }
+                _ => false,
+            };
+            if was_racing {
+                self.leave_multicast();
+            }
         }
         self.feed_reorder(seq, payload);
         self.check_handoff_complete();
@@ -677,6 +849,23 @@ impl Upstream {
             Some(FccState::McastRequested)
         );
         if !in_transition {
+            // Race window: FCC requested/pending and multicast was
+            // pre-joined. Buffer instead of feeding so the winner
+            // (FCC burst or early fallback) starts clean, with no
+            // duplicate or out-of-order delivery to clients.
+            let racing = matches!(
+                self.fcc.as_ref().map(|f| (f.state, f.racing)),
+                Some((FccState::Requested, true))
+                    | Some((FccState::UnicastPending, true))
+            );
+            if racing {
+                let f = self.fcc.as_mut().unwrap();
+                if f.pending_mcast.len() >= 1024 {
+                    f.pending_mcast.drain(..512);
+                }
+                f.pending_mcast.push((seq, payload.into()));
+                return;
+            }
             self.feed_reorder(seq, payload);
             return;
         }
@@ -751,6 +940,9 @@ impl Upstream {
                 let _ = f.send_triple(&term, server);
                 f.term_sent = true;
             }
+        }
+        if let Some(f) = self.fcc.as_mut() {
+            f.racing = false;
         }
         self.join_multicast()?;
         // Reuse the handoff completion path to flush any pending packets.
@@ -1107,6 +1299,21 @@ impl Upstream {
         let now = Instant::now();
         match f.state {
             FccState::Requested | FccState::UnicastPending => {
+                // Race deadline: multicast already flowing (buffered)
+                // and FCC has not even answered -> do not wait out the
+                // full signaling timeout, start from the buffer now.
+                if f.state == FccState::Requested
+                    && f.racing
+                    && !f.pending_mcast.is_empty()
+                    && self.cfg.fcc_race_ms > 0
+                    && self.cfg.fcc_race_ms < self.cfg.fcc_timeout_ms
+                    && now.duration_since(f.started)
+                        >= Duration::from_millis(self.cfg.fcc_race_ms)
+                {
+                    return self.fallback_to_multicast(
+                        "fcc race: multicast flowing, no FCC response",
+                    );
+                }
                 if now.duration_since(f.last_data)
                     >= Duration::from_millis(self.cfg.fcc_timeout_ms)
                 {
@@ -1232,6 +1439,8 @@ fn create_fcc_session(
         unicast_start: None,
         redirects: 0,
         pending_mcast: Vec::new(),
+        started: Instant::now(),
+        racing: false,
     };
     let req = fcc::build_request(client_port, key.group, key.port);
     session
@@ -1318,6 +1527,8 @@ fn create_huawei_fcc_session(
         unicast_start: None,
         redirects: 0,
         pending_mcast: Vec::new(),
+        started: Instant::now(),
+        racing: false,
     };
     let req = fcc_huawei::build_request(bind_ip, signal_port, key.group);
     session
@@ -1506,6 +1717,8 @@ fn new_upstream(
         last_tick: Instant::now(),
         flushed: Vec::new(),
         spare_batch: None,
+        batch_limit: 64 * 1024,
+        batch_wait: Duration::from_millis(32),
     };
     if let Some(fp) = fec_port {
         match make_udp_socket(cfg.udp_rcvbuf_size) {
@@ -1541,6 +1754,7 @@ fn new_upstream(
                 Ok(session) => {
                     up.fcc = Some(session);
                     up.set_fcc_state_label("huawei-requested");
+                    up.start_fcc_race();
                 }
                 Err(e) => {
                     log(&format!("Huawei FCC init failed ({e}), pure multicast"));
@@ -1553,6 +1767,7 @@ fn new_upstream(
             Ok(session) => {
                 up.fcc = Some(session);
                 up.set_fcc_state_label("requested");
+                up.start_fcc_race();
             }
             Err(e) => {
                 log(&format!("FCC init failed ({e}), pure multicast"));
@@ -1667,7 +1882,9 @@ enum WorkerCmd {
         source: ChannelSource,
         stream: std::net::TcpStream,
         peer: String,
+        service_url: String,
     },
+    DisconnectClient(String),
     CleanupCheck,
 }
 
@@ -1698,7 +1915,7 @@ fn spawn_worker(idx: usize, cfg: Arc<Config>, total_clients: Arc<AtomicUsize>) -
     std::thread::Builder::new()
         .name(format!("worker-{idx}"))
         .stack_size(4 * 1024 * 1024)
-        .spawn(move || run_worker(cfg, total_clients, wake_fd, rx))
+        .spawn(move || run_worker(idx, cfg, total_clients, wake_fd, rx))
         .expect("spawn epoll worker");
     WorkerHandle { tx, wake_fd }
 }
@@ -1713,6 +1930,10 @@ enum FdKind {
 }
 
 struct WClient {
+    client_id: String,
+    service_url: String,
+    started: Instant,
+    queue_highwater: u64,
     stream: std::net::TcpStream,
     queue: std::collections::VecDeque<Arc<Vec<u8>>>,
     offset: usize,
@@ -1744,24 +1965,26 @@ impl Upstream {
     fn maybe_flush(&mut self) {
         self.maybe_flush_forced(false);
     }
-    /// Batching window mirrors the C send-queue threshold (64KB):
-    /// at ~11Mbps that is ~46ms of stream, capped here at 32ms.
-    /// Startup (a client awaiting its first bytes) flushes at once.
+    /// Adaptive batching: profile (limit/wait) is set by the worker
+    /// from its load -- small batches for low latency when idle,
+    /// C-version 64KB/32ms when busy. Startup (a client awaiting
+    /// its first bytes) and FCC transition always flush at once.
     fn maybe_flush_forced(&mut self, force: bool) {
         if self.out_batch.is_empty() {
             return;
         }
         let age_ok = self
             .batch_since
-            .map(|t| t.elapsed() >= Duration::from_millis(32))
+            .map(|t| t.elapsed() >= self.batch_wait)
             .unwrap_or(true);
-        if force || !self.steady() || self.out_batch.len() >= 64 * 1024 || age_ok {
+        if force || !self.steady() || self.out_batch.len() >= self.batch_limit || age_ok {
             self.flush_batch();
         }
     }
 }
 
 struct Worker {
+    idx: usize,
     cfg: Arc<Config>,
     total_clients: Arc<AtomicUsize>,
     epfd: i32,
@@ -1774,6 +1997,7 @@ struct Worker {
     headers: Arc<Vec<u8>>,
     batch: RecvBatch,
     buf: Vec<u8>,
+    last_registry: Instant,
 }
 
 fn epoll_ctl(epfd: i32, op: i32, fd: i32, events: u32, token: u64) {
@@ -1845,6 +2069,7 @@ impl Worker {
                 source,
                 stream,
                 peer,
+                service_url,
             } => {
                 let label = channel.label.clone();
                 match self.ensure_channel(channel.clone(), &source) {
@@ -1855,10 +2080,33 @@ impl Worker {
                         self.next_client += 1;
                         let headers = self.headers();
                         let header_len = headers.len() as u64;
+                        let client_id =
+                            format!("{peer}-worker{}-seq{id}", self.idx);
+                        registry_upsert(ClientInfo {
+                            client_id: client_id.clone(),
+                            worker_idx: self.idx,
+                            peer: peer.clone(),
+                            service_url: service_url.clone(),
+                            state: 0,
+                            started: Instant::now(),
+                            bytes_sent: 0,
+                            bandwidth: 0,
+                            queue_bytes: 0,
+                            queue_limit_bytes: 64 * 64 * 1024,
+                            queue_highwater: 0,
+                            dropped_bytes: 0,
+                            slow: false,
+                            last_bytes: 0,
+                            last_sample: Instant::now(),
+                        });
                         if let Some(wc) = self.channels.get_mut(&source_id) {
                             wc.clients.insert(
                                 id,
                                 WClient {
+                                    client_id,
+                                    service_url,
+                                    started: Instant::now(),
+                                    queue_highwater: 0,
                                     stream,
                                     queue: std::collections::VecDeque::new(),
                                     offset: 0,
@@ -1893,6 +2141,18 @@ impl Worker {
                     }
                 }
             }
+            WorkerCmd::DisconnectClient(client_id) => {
+                let target = self.channels.iter().find_map(|(sid, wc)| {
+                    wc.clients
+                        .iter()
+                        .find(|(_, c)| c.client_id == client_id)
+                        .map(|(id, _)| (sid.clone(), *id))
+                });
+                if let Some((sid, id)) = target {
+                    log(&format!("disconnecting client {client_id} (status api)"));
+                    self.close_client(&sid, id);
+                }
+            }
             WorkerCmd::CleanupCheck => {}
         }
     }
@@ -1903,7 +2163,7 @@ impl Worker {
             && wc
                 .up
                 .batch_since
-                .map(|t| t.elapsed() < Duration::from_millis(32))
+                .map(|t| t.elapsed() < wc.up.batch_wait)
                 .unwrap_or(false)
     }
 
@@ -2027,6 +2287,7 @@ impl Worker {
             None => None,
         };
         if let Some((c, channel)) = removed {
+            registry_remove(&c.client_id);
             log(&format!(
                 "client {} disconnected from {} after {} bytes (dropped_slow={})",
                 c.peer,
@@ -2175,6 +2436,7 @@ impl Worker {
             let client_ids: Vec<u64> = wc.clients.keys().copied().collect();
             for id in client_ids {
                 if let Some(c) = wc.clients.remove(&id) {
+                    registry_remove(&c.client_id);
                     log(&format!(
                         "client {} disconnected from {} after {} bytes (dropped_slow={})",
                         c.peer,
@@ -2204,12 +2466,59 @@ impl Worker {
         }
     }
 
+    /// (batch_limit, batch_wait) for this worker's current load.
+    fn batch_profile(&self) -> (usize, Duration) {
+        let chans = self.channels.len();
+        let clients: usize = self.channels.values().map(|c| c.clients.len()).sum();
+        if chans <= 1 && clients <= 2 {
+            // 16KB/8ms measured worse on CPU (flush frequency);
+            // 32KB/16ms halves steady-state latency vs C profile.
+            (32 * 1024, Duration::from_millis(16))
+        } else if chans <= 4 && clients <= 8 {
+            (48 * 1024, Duration::from_millis(24))
+        } else {
+            (64 * 1024, Duration::from_millis(32))
+        }
+    }
+
     fn tick_all(&mut self) {
+        // Refresh status registry ~2x/s.
+        if self.last_registry.elapsed() >= Duration::from_millis(500) {
+            self.last_registry = Instant::now();
+            for wc in self.channels.values() {
+                let state = state_code(&wc.channel.stats.fcc_state.lock().unwrap());
+                for c in wc.clients.values() {
+                    let queue_bytes: u64 =
+                        c.queue.iter().map(|b| b.len() as u64).sum::<u64>()
+                            .saturating_sub(c.offset as u64);
+                    registry_upsert(ClientInfo {
+                        client_id: c.client_id.clone(),
+                        worker_idx: self.idx,
+                        peer: c.peer.clone(),
+                        service_url: c.service_url.clone(),
+                        state: if c.awaiting_first.is_some() { 0 } else { state },
+                        started: c.started,
+                        bytes_sent: c.sent.saturating_sub(c.header_len),
+                        bandwidth: 0,
+                        queue_bytes,
+                        queue_limit_bytes: 64 * 64 * 1024,
+                        queue_highwater: c.queue_highwater.max(queue_bytes),
+                        dropped_bytes: c.dropped,
+                        slow: c.dropped > 0,
+                        last_bytes: 0,
+                        last_sample: Instant::now(),
+                    });
+                }
+            }
+        }
         let ids: Vec<String> = self.channels.keys().cloned().collect();
         for source_id in ids {
             // Timers + flush.
             let mut err: Option<String> = None;
+            let (bl, bw) = self.batch_profile();
             if let Some(wc) = self.channels.get_mut(&source_id) {
+                wc.up.batch_limit = bl;
+                wc.up.batch_wait = bw;
                 if wc.up.last_tick.elapsed() >= Duration::from_millis(10) {
                     wc.up.last_tick = Instant::now();
                     if let Err(e) = wc.up.tick() {
@@ -2385,6 +2694,7 @@ impl Worker {
 }
 
 fn run_worker(
+    idx: usize,
     cfg: Arc<Config>,
     total_clients: Arc<AtomicUsize>,
     wake_fd: i32,
@@ -2403,6 +2713,7 @@ fn run_worker(
         .into_bytes(),
     );
     let mut worker = Worker {
+        idx,
         cfg,
         headers,
         total_clients,
@@ -2415,6 +2726,7 @@ fn run_worker(
         next_client: 1,
         batch: RecvBatch::new(),
         buf: vec![0u8; 65536],
+        last_registry: Instant::now(),
     };
     worker.run();
 }

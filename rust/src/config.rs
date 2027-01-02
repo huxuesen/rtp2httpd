@@ -28,6 +28,11 @@ pub struct Config {
     pub m3u_url: Option<String>,
     /// FCC signaling timeout in milliseconds (C version uses 80ms).
     pub fcc_timeout_ms: u64,
+    /// FCC/multicast race: if multicast is already flowing and the FCC
+    /// server has not answered within this many ms, fall back early
+    /// (0 = wait the full fcc_timeout_ms; multicast is pre-joined and
+    /// buffered either way).
+    pub fcc_race_ms: u64,
     pub reorder_window: usize,
     pub reorder_timeout_ms: u64,
     // --- C-version parity options ---
@@ -77,6 +82,7 @@ impl Default for Config {
             rtsp_user_agent: None,
             m3u_url: None,
             fcc_timeout_ms: 80,
+            fcc_race_ms: 50,
             reorder_window: 64,
             reorder_timeout_ms: 200,
             verbosity: 1,
@@ -525,6 +531,13 @@ pub fn parse_args(args: &[String]) -> ParseResult {
                 match v.parse() {
                     Ok(n) => cfg.fcc_timeout_ms = n,
                     Err(_) => return ParseResult::Exit(format!("invalid --fcc-timeout-ms: {v}")),
+                }
+            }
+            "--fcc-race-ms" => {
+                let v = opt_value!();
+                match v.parse() {
+                    Ok(n) => cfg.fcc_race_ms = n,
+                    Err(_) => return ParseResult::Exit(format!("invalid --fcc-race-ms: {v}")),
                 }
             }
             "--reorder-window" => {
