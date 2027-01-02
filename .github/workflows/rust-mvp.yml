@@ -60,6 +60,14 @@ jobs:
           echo "DATE=${DATE}" >> "$GITHUB_ENV"
           VER=$(grep -m1 '^version' rust/Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
           echo "VER=${VER}" >> "$GITHUB_ENV"
+          # Package version scheme: 99.<rust-version>-r<rev>, e.g.
+          # Rust 0.2.0 -> 99.0.2.0-r10. The 99. prefix keeps this
+          # drop-in package newer than any plausible upstream C
+          # release (3.17.2, 3.19.0, 4.0.0, ...) so `apk upgrade`
+          # against the firmware feed never replaces it with the
+          # C version. apk-tools has no epoch support, hence 99.
+          # Bump the -r revision on every packaging change.
+          echo "PKGVER=99.${VER}-r10" >> "$GITHUB_ENV"
       - name: Assemble apk package root
         run: |
           set -eux
@@ -83,7 +91,7 @@ jobs:
           chmod +x "$APK"
           "$APK" mkpkg \
             --info "name:rtp2httpd" \
-            --info "version:${VER}-r9" \
+            --info "version:${PKGVER}" \
             --info "arch:aarch64_cortex-a53" \
             --info "description:rtp2httpd full Rust drop-in replacement (RTP/UDP/RTSP to HTTP, FCC, playlist, DLNA, HDHomeRun)" \
             --info "license:GPL-2.0" \
@@ -91,9 +99,9 @@ jobs:
             --info "provides:rtp2httpd-any" \
             --script "post-install:rust/openwrt/scripts/post-install" \
             --files pkg \
-            --output "dist/rtp2httpd-rust-${VER}-r9-${DATE}.apk"
+            --output "dist/rtp2httpd-rust-${PKGVER}-${DATE}.apk"
           ls -lh dist/
       - uses: actions/upload-artifact@v4
         with:
-          name: rtp2httpd-rust-${{ env.VER }}-r9-${{ env.DATE }}
+          name: rtp2httpd-rust-${{ env.PKGVER }}-${{ env.DATE }}
           path: dist/*

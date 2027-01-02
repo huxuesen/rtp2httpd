@@ -122,14 +122,16 @@ aarch64 musl 静态二进制与 apk 由 CI 构建
 ## OpenWrt 安装（原版替身包）
 
 CI 生成的 apk 文件名带 rust 与北京时间分钟
-（如 `rtp2httpd-rust-0.2.0-r9-20270102-0930.apk`），
+（如 `rtp2httpd-rust-99.0.2.0-r10-20270102-0930.apk`），
 但**包名、二进制、init、UCI 配置与 C 版完全同名**
 （包 `rtp2httpd`、`/usr/bin/rtp2httpd`、`/etc/init.d/rtp2httpd`、
 `/etc/config/rtp2httpd`，provides `rtp2httpd-any`），
 是原版的直接替身：luci-app-rtp2httpd 与 rtl9617c iptv-v2
-插件（写 `iptv_v2` 实例并重启服务）无感识别。版本 0.2.0-r9
-与原版 3.17.2 明确区分；注意版本号低于原版，`apk upgrade`
-走固件 feed 时可能被原版覆盖，升级后留意，必要时重装本包。
+插件（写 `iptv_v2` 实例并重启服务）无感识别。包版本号用
+`99.<Rust版本>-r<修订>` 方案（如 Rust 0.2.0 → `99.0.2.0-r10`）：
+99. 前缀保证高于上游 C 版任何可预见版本（3.17.2/3.19.0/4.0.0…），
+`apk upgrade` 走固件 feed 不会把本包覆盖回 C 版
+（apk-tools 不支持 epoch，故用 99. 前缀）。
 
 ```sh
 apk add --allow-untrusted ./rtp2httpd-rust-*.apk
@@ -141,5 +143,6 @@ HTTP 代理（backend 选 rtp2httpd）或手工 `uci set
 rtp2httpd.iptv_v2.enabled='1'` 后重启服务即可。
 验证：`http://192.168.0.1:5140/status`、`/player`、`/playlist.m3u`。
 
-回滚：从固件 feed 重装原版 `apk add rtp2httpd`（或刷回带
-C 版的固件），配置同名同格式不用改。
+回滚：从固件 feed 重装原版需显式降级
+`apk add --force-broken-world rtp2httpd=3.17.2-r1`（版本号以
+feed 实际为准，或刷回带 C 版的固件），配置同名同格式不用改。
